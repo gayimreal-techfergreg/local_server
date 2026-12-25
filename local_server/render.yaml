@@ -3,6 +3,13 @@ services:
     name: hl2-soundcloud-studio
     env: python
     plan: free
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install --upgrade pip && pip install --upgrade -r requirements.txt
     startCommand: python server.py
     healthCheckPath: /api/health
+    envVars:
+      - key: MAX_FFMPEG_CONCURRENT
+        value: "6"
+      - key: SEARCH_CACHE_TTL
+        value: "300"
+      - key: RL_MAX_PER_MIN
+        value: "45"
