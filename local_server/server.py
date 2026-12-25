@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
-HL2 SoundCloud Studio Server (v5.1) - Fast In-Process yt_dlp + Stream Cache
-Optimized for Render free tier & GMod BASS (avoids BASS_ERROR_TIMEOUT).
+HL2 SoundCloud Studio Server (v6.0)
+- Fast in-process yt_dlp + 25m stream cache
+- /api/resolve?url=<track> -> returns direct CDN audio URL (bypasses Render proxy & avoids timeouts)
+- /api/stream?url=<track>  -> same-origin proxy (enables real Web Audio EQ/Compressor)
 """
 
 import json
@@ -23,7 +25,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_HTML = os.path.join(BASE_DIR, "static", "index.html")
 LIBRARY_FILE = os.path.join(BASE_DIR, "library.json")
 
-# Cache resolved progressive stream URLs for 25 minutes so BASS connects instantly
 CACHE_TTL = 25 * 60
 STREAM_CACHE = {}
 CACHE_LOCK = threading.Lock()
@@ -34,18 +35,18 @@ def cache_get(track_url):
         entry = STREAM_CACHE.get(track_url)
         if not entry:
             return None
-        stream_url, ctype, ts = entry
+        stream_url, ctype, is_hls, ts = entry
         if (time.time() - ts) > CACHE_TTL:
             STREAM_CACHE.pop(track_url, None)
             return None
-        return (stream_url, ctype)
+        return (stream_url, ctype, is_hls)
 
 
-def cache_set(track_url, stream_url, ctype):
+def cache_set(track_url, stream_url, ctype, is_hls=False):
     if not track_url or not stream_url:
         return
     with CACHE_LOCK:
-        STREAM_CACHE[track_url] = (stream_url, ctype, time.time())
+        STREAM_CACHE[track_url] = (stream_url, ctype, is_hls, time.time())
 
 
 def default_library():
@@ -103,46 +104,51 @@ def normalize_track_url(raw_url):
     return raw_url
 
 
-def pick_progressive_audio(info):
+def pick_best_audio(info):
     formats = info.get("formats") or []
     best_mp3 = None
-    best_other = None
+    best_prog = None
+    best_hls = None
 
     for f in formats:
         url = f.get("url") or ""
+        if not url:
+            continue
         proto = (f.get("protocol") or "").lower()
         ext = (f.get("ext") or "").lower()
         fid = (f.get("format_id") or "").lower()
-        if not url or "m3u8" in proto or ".m3u8" in url.lower() or "hls" in fid:
-            continue
-        if proto not in ("http", "https"):
-            continue
-        if ext == "mp3" or "http_mp3" in fid:
-            best_mp3 = (url, "audio/mpeg")
-            break
-        if f.get("acodec") not in (None, "none"):
-            ctype = "audio/ogg" if ext in ("ogg", "opus") else ("audio/mp4" if ext in ("m4a", "mp4") else "audio/mpeg")
-            best_other = (url, ctype)
+        is_hls = ("m3u8" in proto) or (".m3u8" in url.lower()) or ("hls" in fid)
+
+        if not is_hls and proto in ("http", "https"):
+            if ext == "mp3" or "http_mp3" in fid:
+                best_mp3 = (url, "audio/mpeg", False)
+                break
+            if f.get("acodec") not in (None, "none"):
+                ctype = "audio/ogg" if ext in ("ogg", "opus") else ("audio/mp4" if ext in ("m4a", "mp4") else "audio/mpeg")
+                best_prog = (url, ctype, False)
+        elif is_hls and f.get("acodec") not in (None, "none"):
+            best_hls = (url, "application/vnd.apple.mpegurl", True)
 
     if best_mp3:
         return best_mp3
-    if best_other:
-        return best_other
+    if best_prog:
+        return best_prog
+    if best_hls:
+        return best_hls
 
     top_url = info.get("url") or ""
-    if top_url and ".m3u8" not in top_url.lower():
-        return (top_url, "audio/mpeg")
-    return (None, None)
+    if top_url:
+        return (top_url, "audio/mpeg", ".m3u8" in top_url.lower())
+    return (None, None, False)
 
 
 def item_to_track(item):
     url = item.get("webpage_url") or normalize_track_url(item.get("url") or "")
     if not url:
         return None
-    # Pre-cache direct progressive audio URL right during search!
-    stream_url, ctype = pick_progressive_audio(item)
+    stream_url, ctype, is_hls = pick_best_audio(item)
     if stream_url:
-        cache_set(url, stream_url, ctype)
+        cache_set(url, stream_url, ctype, is_hls)
     return {
         "id": str(item.get("id") or url),
         "title": item.get("title") or "Unknown Track",
@@ -150,13 +156,13 @@ def item_to_track(item):
         "duration": item.get("duration") or 0,
         "thumbnail": pick_thumbnail(item),
         "url": url,
+        "direct_url": stream_url if (stream_url and not is_hls) else "",
     }
 
 
 def search_soundcloud(query, limit=25):
     if yt_dlp is None:
         raise RuntimeError("yt_dlp is not installed on server")
-
     query = query.strip()
     is_url = query.startswith("http://") or query.startswith("https://")
     target = query if is_url else f"scsearch{max(5, min(int(limit), 40))}:{query}"
@@ -170,12 +176,10 @@ def search_soundcloud(query, limit=25):
     }
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(target, download=False)
-
     if not info:
         return []
     entries = info.get("entries") if "entries" in info else [info]
-    results = []
-    seen = set()
+    results, seen = [], set()
     for item in (entries or []):
         if not item:
             continue
@@ -191,12 +195,9 @@ def resolve_audio_stream(track_url):
     track_url = normalize_track_url(track_url)
     cached = cache_get(track_url)
     if cached:
-        print(f"[stream] CACHE HIT for {track_url[:65]}", flush=True)
         return cached
-
     if yt_dlp is None:
         raise RuntimeError("yt_dlp is not installed on server")
-
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -205,16 +206,13 @@ def resolve_audio_stream(track_url):
     }
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(track_url, download=False)
-
     if not info:
-        raise RuntimeError("Could not extract track info from SoundCloud")
-
-    stream_url, ctype = pick_progressive_audio(info)
+        raise RuntimeError("Could not extract track info")
+    stream_url, ctype, is_hls = pick_best_audio(info)
     if not stream_url:
-        raise RuntimeError("No direct progressive MP3 stream available for this track (HLS-only or geo/Go+ restricted)")
-
-    cache_set(track_url, stream_url, ctype)
-    return (stream_url, ctype)
+        raise RuntimeError("No audio stream found for this track")
+    cache_set(track_url, stream_url, ctype, is_hls)
+    return (stream_url, ctype, is_hls)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -257,7 +255,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/health":
-            self.send_json({"ok": True, "service": "hl2_sc_studio", "version": "5.1", "cached": len(STREAM_CACHE)})
+            self.send_json({"ok": True, "service": "hl2_sc_studio", "version": "6.0", "cached": len(STREAM_CACHE)})
             return
 
         if parsed.path == "/api/library":
@@ -281,6 +279,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(e), "results": []}, status=500)
             return
 
+        if parsed.path == "/api/resolve":
+            track_url = (qs.get("url", [""])[0] or "").strip()
+            if not track_url:
+                self.send_json({"ok": False, "error": "Missing url"}, status=400)
+                return
+            try:
+                stream_url, ctype, is_hls = resolve_audio_stream(track_url)
+                self.send_json({"ok": True, "stream_url": stream_url, "content_type": ctype, "is_hls": is_hls})
+            except Exception as e:
+                print(f"[resolve] ERROR for {track_url}: {e}", flush=True)
+                self.send_json({"ok": False, "error": str(e)}, status=500)
+            return
+
         if parsed.path == "/api/stream":
             track_url = (qs.get("url", [""])[0] or "").strip()
             if not track_url or not (track_url.startswith("http://") or track_url.startswith("https://")):
@@ -288,7 +299,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 if "soundcloud.com" in track_url.lower():
-                    direct_url, fallback_ctype = resolve_audio_stream(track_url)
+                    direct_url, fallback_ctype, is_hls = resolve_audio_stream(track_url)
+                    if is_hls:
+                        self.send_json({"error": "HLS_ONLY", "hls_url": direct_url}, status=422)
+                        return
                 else:
                     direct_url, fallback_ctype = (track_url, "audio/mpeg")
 
@@ -356,9 +370,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     print("==============================================")
-    print("  HL2 SoundCloud Studio Server (v5.1)")
+    print("  HL2 SoundCloud Studio Server (v6.0)")
     print(f"  Listening on http://{HOST}:{PORT}")
-    print("  In-process yt_dlp + 25m stream cache enabled")
+    print("  Endpoints: /api/search, /api/resolve, /api/stream")
     print("==============================================")
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     try:
