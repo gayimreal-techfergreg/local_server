@@ -977,7 +977,7 @@ const I18N = {
     emptyTitleSearch: "Пока пусто",
     emptyTitleList: "Здесь пока нет треков",
     emptyDescSearch: "Введи название трека/артиста или вставь прямую ссылку на трек/плейлист SoundCloud.",
-    emptyDescList: t("emptyDescList"),
+    emptyDescList: "Добавляй треки в избранное или плейлист прямо из поиска.",
     addToFav: "В избранное",
     removeFromPl: "Убрать из плейлиста",
     launchingGmod: "Запускаю в GMod: {title}",
@@ -1596,7 +1596,7 @@ function renderList() {
     const desc = document.createTextNode(
       activeView === "search"
         ? t("emptyDescSearch")
-        : "Добавляй треки в избранное или плейлист прямо из поиска."
+        : t("emptyDescList")
     );
     empty.appendChild(strong);
     empty.appendChild(desc);
