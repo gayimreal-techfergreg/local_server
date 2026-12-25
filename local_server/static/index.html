@@ -898,6 +898,7 @@ let currentPos = 0;
 let currentDur = 0;
 let seekBase = 0;
 let isSeeking = false;
+let isSwitchingSrc = false;
 let shuffleOn = false;
 let repeatMode = 0; // 0: off, 1: all, 2: one
 let isMuted = false;
@@ -1732,9 +1733,24 @@ audio.onpause = () => {
   renderList();
 };
 audio.onerror = () => {
+  const err = audio.error;
+  // Ignore expected abort errors while switching src or scrubbing
+  if (isSwitchingSrc || !audio.currentSrc || (err && err.code === 1)) return;
+  const code = err ? err.code : 0;
+  const reasons = {
+    2: "сбой сети",
+    3: "ошибка декодирования",
+    4: "неподдерживаемый формат"
+  };
+  const detail = reasons[code] || ("код " + code);
+  // If browser failed after seeking on stitched stream, try hls.js automatically
+  if (currentTrack && !window._hlsInst && seekBase > 0) {
+    seekWithHlsFallback(currentTrack, seekBase);
+    return;
+  }
   playbackState = "error";
   setPlayButtonVisual();
-  setStatus(false, "Ошибка аудиопотока в браузере.", "error");
+  setStatus(false, `Ошибка аудиопотока (${detail}).`, "error");
 };
 audio.ontimeupdate = () => {
   if (!isGMod()) {
@@ -1750,7 +1766,65 @@ seekBar.oninput = () => {
     curTime.textContent = fmtTime((parseFloat(seekBar.value) / 100) * dur);
   }
 };
-seekBar.onchange = () => {
+async function seekWithHlsFallback(item, targetSec) {
+  try {
+    setStatus(true, `Перематываю на ${fmtTime(targetSec)}...`);
+    const r = await fetch(`/api/resolve?url=${encodeURIComponent(item.url)}`);
+    const d = await r.json();
+    if (d.ok && d.stream_url && d.is_hls && window.Hls && window.Hls.isSupported()) {
+      if (window._hlsInst) {
+        try { window._hlsInst.destroy(); } catch (e) {}
+      }
+      isSwitchingSrc = true;
+      const hls = new window.Hls({ enableWorker: false, startPosition: targetSec });
+      window._hlsInst = hls;
+      seekBase = 0;
+      hls.loadSource(d.stream_url);
+      hls.attachMedia(audio);
+      await new Promise((resolve, reject) => {
+        hls.on(window.Hls.Events.MANIFEST_PARSED, () => resolve());
+        hls.on(window.Hls.Events.ERROR, (_, data) => {
+          if (data && data.fatal) reject(new Error(data.details || "HLS error"));
+        });
+      });
+      audio.currentTime = targetSec;
+      await audio.play();
+      isSwitchingSrc = false;
+      playbackState = "playing";
+      setPlayButtonVisual();
+      setStatus(false, `Играет (HLS): ${item.title}`, "ok");
+      return;
+    }
+    if (d.ok && d.stream_url && !d.is_hls) {
+      isSwitchingSrc = true;
+      seekBase = 0;
+      audio.src = d.stream_url;
+      audio.load();
+      await new Promise((resolve) => {
+        const onMeta = () => { audio.removeEventListener("loadedmetadata", onMeta); resolve(); };
+        audio.addEventListener("loadedmetadata", onMeta);
+        setTimeout(resolve, 2500);
+      });
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        audio.currentTime = Math.min(audio.duration - 0.5, targetSec);
+      }
+      await audio.play();
+      isSwitchingSrc = false;
+      playbackState = "playing";
+      setPlayButtonVisual();
+      setStatus(false, `Играет (CDN): ${item.title}`, "ok");
+      return;
+    }
+    throw new Error(d.error || "Поток не поддерживает перемотку");
+  } catch (err) {
+    isSwitchingSrc = false;
+    playbackState = "error";
+    setPlayButtonVisual();
+    setStatus(false, `Не удалось перемотать: ${err.message}`, "error");
+  }
+}
+
+seekBar.onchange = async () => {
   isSeeking = false;
   const dur = getEffectiveDuration(currentDur);
   if (dur <= 0 || !currentTrack) return;
@@ -1759,17 +1833,36 @@ seekBar.onchange = () => {
     currentPos = target;
     curTime.textContent = fmtTime(target);
     window.gmodPlayer.onSeek(target);
-  } else if (!isGMod()) {
-    if (Number.isFinite(audio.duration) && audio.duration > 0 && audio.seekable && audio.seekable.length > 0 && seekBase === 0) {
-      audio.currentTime = Math.min(audio.duration - 0.5, target);
-    } else {
-      // HLS / non-seekable stream: reload from server ?start=<sec>
-      seekBase = Math.floor(target);
-      audio.src = `/api/stream?url=${encodeURIComponent(currentTrack.url)}&start=${seekBase}`;
-      audio.play().catch(() => {});
-      updateProgressUI(seekBase, dur);
+    return;
+  }
+  if (isGMod()) return;
+
+  // 1. If hls.js already owns the stream, native seeking is instant
+  if (window._hlsInst) {
+    seekBase = 0;
+    audio.currentTime = target;
+    updateProgressUI(target, dur);
+    return;
+  }
+
+  // 2. If progressive MP3 with full seekable range, native seeking is instant
+  let canNativeSeek = false;
+  if (Number.isFinite(audio.duration) && audio.duration > 0 && seekBase === 0 && audio.seekable) {
+    for (let i = 0; i < audio.seekable.length; i++) {
+      if (target >= audio.seekable.start(i) && target <= audio.seekable.end(i)) {
+        canNativeSeek = true;
+        break;
+      }
     }
   }
+  if (canNativeSeek) {
+    audio.currentTime = Math.min(audio.duration - 0.5, target);
+    updateProgressUI(target, dur);
+    return;
+  }
+
+  // 3. Stitched / non-seekable stream: prefer hls.js native seek (with ?start= server fallback)
+  await seekWithHlsFallback(currentTrack, target);
 };
 
 volBar.oninput = () => {
