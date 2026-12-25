@@ -28,13 +28,24 @@ try:
 except ImportError:
     yt_dlp = None
 
-VERSION = "7.5"
+VERSION = "7.7"
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8787"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_HTML = os.path.join(BASE_DIR, "static", "index.html")
 LIBRARY_FILE = os.path.join(BASE_DIR, "library.json")
-FFMPEG_BIN = shutil.which("ffmpeg")
+def find_ffmpeg():
+    path = shutil.which("ffmpeg")
+    if path:
+        return path
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+FFMPEG_BIN = find_ffmpeg()
 
 CACHE_TTL = 25 * 60
 CACHE_MAX_ITEMS = 400
@@ -135,8 +146,13 @@ def _prune_cache_locked(now):
             STREAM_CACHE.pop(k, None)
 
 
-def cache_get(track_url):
-    key = normalize_track_url(track_url)
+def _cache_key(track_url, prefer_mp3=False):
+    base = normalize_track_url(track_url)
+    return f"{base}#mp3" if (base and prefer_mp3) else base
+
+
+def cache_get(track_url, prefer_mp3=False):
+    key = _cache_key(track_url, prefer_mp3)
     if not key:
         return None
     now = time.time()
@@ -151,8 +167,8 @@ def cache_get(track_url):
         return (stream_url, ctype, is_hls)
 
 
-def cache_set(track_url, stream_url, ctype, is_hls=False):
-    key = normalize_track_url(track_url)
+def cache_set(track_url, stream_url, ctype, is_hls=False, prefer_mp3=False):
+    key = _cache_key(track_url, prefer_mp3)
     if not key or not stream_url:
         return
     now = time.time()
@@ -162,6 +178,13 @@ def cache_set(track_url, stream_url, ctype, is_hls=False):
 
 
 def cache_delete(track_url):
+    base = normalize_track_url(track_url)
+    with CACHE_LOCK:
+        STREAM_CACHE.pop(base, None)
+        STREAM_CACHE.pop(f"{base}#mp3", None)
+    return
+
+def _unused_del(track_url):
     key = normalize_track_url(track_url)
     if not key:
         return
@@ -321,7 +344,7 @@ def _sc_track_obj_to_track(obj):
     }
 
 
-def _resolve_transcodings(track_obj, cid):
+def _resolve_transcodings(track_obj, cid, prefer_mp3=False):
     media = track_obj.get("media") if isinstance(track_obj, dict) else None
     transcodings = (media or {}).get("transcodings") or []
     prog_candidates = []
@@ -353,7 +376,19 @@ def _resolve_transcodings(track_obj, cid):
             hls_candidates.append((score, tr_url, ctype, True))
 
     headers = {"Origin": "https://soundcloud.com", "Referer": "https://soundcloud.com/"}
-    for pool in (prog_candidates, hls_candidates):
+    if prefer_mp3:
+        # For GMod BASS: progressive MP3 -> HLS MP3 -> progressive other -> HLS other (for ffmpeg)
+        prog_mp3 = [c for c in prog_candidates if c[2] == "audio/mpeg"]
+        hls_mp3 = [c for c in hls_candidates if c[2] == "audio/mpeg"]
+        prog_other = [c for c in prog_candidates if c[2] != "audio/mpeg"]
+        hls_other = [c for c in hls_candidates if c[2] != "audio/mpeg"]
+        pools = (prog_mp3, hls_mp3, prog_other, hls_other)
+    else:
+        pools = (prog_candidates, hls_candidates)
+
+    for pool in pools:
+        if not pool:
+            continue
         pool.sort(key=lambda x: x[0], reverse=True)
         for _, tr_url, ctype, is_hls in pool:
             sep = "&" if "?" in tr_url else "?"
@@ -733,13 +768,13 @@ def search_soundcloud(query, limit=25):
     return []
 
 
-def resolve_audio_stream(track_url, force_refresh=False):
+def resolve_audio_stream(track_url, force_refresh=False, prefer_mp3=False):
     norm_url = normalize_track_url(track_url)
     if not norm_url or not is_allowed_host(norm_url):
         raise ValueError("Недопустимый URL (разрешены только SoundCloud)")
 
     if not force_refresh:
-        cached = cache_get(norm_url)
+        cached = cache_get(norm_url, prefer_mp3=prefer_mp3)
         if cached:
             return cached
 
@@ -748,9 +783,9 @@ def resolve_audio_stream(track_url, force_refresh=False):
     try:
         track_obj, cid = _sc_api_v2_get("/resolve", {"url": norm_url})
         if isinstance(track_obj, dict):
-            stream_url, ctype, is_hls = _resolve_transcodings(track_obj, cid)
+            stream_url, ctype, is_hls = _resolve_transcodings(track_obj, cid, prefer_mp3=prefer_mp3)
             if stream_url:
-                cache_set(norm_url, stream_url, ctype, is_hls)
+                cache_set(norm_url, stream_url, ctype, is_hls, prefer_mp3=prefer_mp3)
                 return (stream_url, ctype, is_hls)
     except Exception as e:
         errors.append(f"api-v2: {e}")
@@ -972,6 +1007,7 @@ class Handler(BaseHTTPRequestHandler):
             start_sec = max(0.0, min(float(qs.get("start", ["0"])[0] or 0), 36000.0))
         except Exception:
             start_sec = 0.0
+        prefer_mp3 = (qs.get("format", [""])[0] or "").strip().lower() == "mp3"
         if not track_url or not is_allowed_host(track_url):
             self.send_json({"error": "Invalid or disallowed URL"}, status=400)
             return
@@ -979,12 +1015,16 @@ class Handler(BaseHTTPRequestHandler):
         range_header = self.headers.get("Range")
         headers_sent = False
         try:
-            direct_url, fallback_ctype, is_hls = resolve_audio_stream(track_url, force_refresh=False)
+            direct_url, fallback_ctype, is_hls = resolve_audio_stream(track_url, force_refresh=False, prefer_mp3=prefer_mp3)
 
             if is_hls:
-                # 1. Try pure-Python stitching for plain MP3 HLS (or ffmpeg when installed for AAC/fMP4)
-                if FFMPEG_BIN and ("mp4" in (fallback_ctype or "") or "ogg" in (fallback_ctype or "")):
-                    if self._stream_hls_via_ffmpeg(direct_url, head_only=head_only, start_sec=start_sec):
+                # For GMod BASS (?format=mp3), non-MP3 HLS (fMP4/AAC/Opus) MUST be transcoded via ffmpeg
+                is_non_mp3_hls = ("mp4" in (fallback_ctype or "")) or ("ogg" in (fallback_ctype or ""))
+                if is_non_mp3_hls:
+                    if FFMPEG_BIN and self._stream_hls_via_ffmpeg(direct_url, head_only=head_only, start_sec=start_sec):
+                        return
+                    if prefer_mp3:
+                        self.send_json({"error": "MP3_REQUIRED_NO_FFMPEG", "hls_url": direct_url}, status=422)
                         return
                 try:
                     ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only, start_sec=start_sec)
@@ -993,7 +1033,7 @@ class Handler(BaseHTTPRequestHandler):
                 except urllib.error.HTTPError as he:
                     if he.code in (401, 403, 404, 410):
                         cache_delete(track_url)
-                        direct_url, fallback_ctype, is_hls = resolve_audio_stream(track_url, force_refresh=True)
+                        direct_url, fallback_ctype, is_hls = resolve_audio_stream(track_url, force_refresh=True, prefer_mp3=prefer_mp3)
                         ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only, start_sec=start_sec)
                         if ok:
                             return
@@ -1010,7 +1050,7 @@ class Handler(BaseHTTPRequestHandler):
             except urllib.error.HTTPError as http_err:
                 if http_err.code in (401, 403, 404, 410):
                     cache_delete(track_url)
-                    direct_url, fallback_ctype, is_hls = resolve_audio_stream(track_url, force_refresh=True)
+                    direct_url, fallback_ctype, is_hls = resolve_audio_stream(track_url, force_refresh=True, prefer_mp3=prefer_mp3)
                     if is_hls:
                         ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only, start_sec=start_sec)
                         if ok:
