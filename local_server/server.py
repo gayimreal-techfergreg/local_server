@@ -10,6 +10,8 @@ HL2 SoundCloud Studio Server (v7.2)
 - Thread-safe atomic library.json persistence + SSRF host allowlist
 """
 
+import gzip
+import hashlib
 import json
 import os
 import re
@@ -28,7 +30,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-VERSION = "8.0"
+VERSION = "8.1"
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8787"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -42,6 +44,81 @@ FX_FILTERS = {
     "water_room": "aecho=0.8:0.86:55|115:0.30|0.16,lowpass=f=380:poles=2,volume=0.88",
     "muffled": "lowpass=f=900:poles=2",
 }
+
+# --- Release / Free-tier scaling & protection (override via env vars on paid plans) ---
+MAX_FFMPEG_CONCURRENT = max(1, int(os.environ.get("MAX_FFMPEG_CONCURRENT", "6")))
+SEARCH_CACHE_TTL      = max(30, int(os.environ.get("SEARCH_CACHE_TTL", "300")))
+SEARCH_CACHE_MAX      = max(50, int(os.environ.get("SEARCH_CACHE_MAX", "250")))
+RL_MAX_PER_MIN        = max(10, int(os.environ.get("RL_MAX_PER_MIN", "45")))
+
+FFMPEG_SEM = threading.BoundedSemaphore(MAX_FFMPEG_CONCURRENT)
+FFMPEG_ACTIVE_LOCK = threading.Lock()
+FFMPEG_ACTIVE = 0
+
+SEARCH_CACHE_LOCK = threading.Lock()
+SEARCH_CACHE = {}  # (query_lower, limit) -> (results, ts)
+
+STATIC_CACHE_LOCK = threading.Lock()
+STATIC_CACHE = {"mtime": 0.0, "raw": b"", "gz": b"", "etag": ""}
+
+RL_LOCK = threading.Lock()
+RL_BUCKETS = {}  # ip -> [timestamps]
+
+def _get_static_html():
+    st = os.stat(STATIC_HTML)
+    with STATIC_CACHE_LOCK:
+        if STATIC_CACHE["raw"] and STATIC_CACHE["mtime"] == st.st_mtime:
+            return STATIC_CACHE["raw"], STATIC_CACHE["gz"], STATIC_CACHE["etag"]
+        with open(STATIC_HTML, "rb") as f:
+            raw = f.read()
+        gz = gzip.compress(raw, compresslevel=6)
+        etag = '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
+        STATIC_CACHE["mtime"] = st.st_mtime
+        STATIC_CACHE["raw"] = raw
+        STATIC_CACHE["gz"] = gz
+        STATIC_CACHE["etag"] = etag
+        return raw, gz, etag
+
+def _search_cache_get(key):
+    now = time.time()
+    with SEARCH_CACHE_LOCK:
+        entry = SEARCH_CACHE.get(key)
+        if not entry:
+            return None
+        results, ts = entry
+        if (now - ts) > SEARCH_CACHE_TTL:
+            SEARCH_CACHE.pop(key, None)
+            return None
+        return results
+
+def _search_cache_set(key, results):
+    now = time.time()
+    with SEARCH_CACHE_LOCK:
+        if len(SEARCH_CACHE) >= SEARCH_CACHE_MAX:
+            expired = [k for k, (_, ts) in SEARCH_CACHE.items() if (now - ts) > SEARCH_CACHE_TTL]
+            for k in expired:
+                SEARCH_CACHE.pop(k, None)
+            if len(SEARCH_CACHE) >= SEARCH_CACHE_MAX:
+                oldest = sorted(SEARCH_CACHE.items(), key=lambda kv: kv[1][1])
+                for k, _ in oldest[: max(1, len(SEARCH_CACHE) - SEARCH_CACHE_MAX + 1)]:
+                    SEARCH_CACHE.pop(k, None)
+        SEARCH_CACHE[key] = (results, now)
+
+def _check_rate_limit(ip):
+    now = time.time()
+    cutoff = now - 60.0
+    with RL_LOCK:
+        if len(RL_BUCKETS) > 1000:
+            stale = [k for k, v in RL_BUCKETS.items() if not v or v[-1] < cutoff]
+            for k in stale:
+                RL_BUCKETS.pop(k, None)
+        bucket = [t for t in RL_BUCKETS.get(ip, []) if t >= cutoff]
+        if len(bucket) >= RL_MAX_PER_MIN:
+            RL_BUCKETS[ip] = bucket
+            return False
+        bucket.append(now)
+        RL_BUCKETS[ip] = bucket
+        return True
 
 
 def _ffmpeg_has_mp3(exe_path):
@@ -921,11 +998,18 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return True
 
-        global LAST_FFMPEG_ERROR
+        global LAST_FFMPEG_ERROR, FFMPEG_ACTIVE
+        acquired = FFMPEG_SEM.acquire(timeout=4.0)
+        if not acquired:
+            LAST_FFMPEG_ERROR = "SERVER_BUSY_MAX_FFMPEG"
+            return False
+        with FFMPEG_ACTIVE_LOCK:
+            FFMPEG_ACTIVE += 1
         cmd = [
             FFMPEG_BIN,
             "-hide_banner",
             "-loglevel", "error",
+            "-threads", "1",
             "-user_agent", BROWSER_UA,
             "-headers", "Origin: https://soundcloud.com\r\nReferer: https://soundcloud.com/\r\n",
             "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
@@ -947,8 +1031,9 @@ class Handler(BaseHTTPRequestHandler):
             "-f", "mp3",
             "pipe:1",
         ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = None
         try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             first = proc.stdout.read(4096)
             if not first:
                 err = proc.stderr.read().decode("utf-8", errors="ignore").strip()
@@ -980,14 +1065,18 @@ class Handler(BaseHTTPRequestHandler):
                     break
             return True
         finally:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=2)
-            except Exception:
-                pass
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+            with FFMPEG_ACTIVE_LOCK:
+                FFMPEG_ACTIVE = max(0, FFMPEG_ACTIVE - 1)
+            FFMPEG_SEM.release()
 
     def _stream_hls_mp3_segments(self, hls_url, fallback_ctype, head_only=False, start_sec=0.0, fx=""):
         """Pure-Python HLS segment stitcher with ?start=<sec> segment seeking."""
@@ -1213,12 +1302,25 @@ class Handler(BaseHTTPRequestHandler):
             if not os.path.exists(STATIC_HTML):
                 self.send_error(404, "index.html not found")
                 return
-            with open(STATIC_HTML, "rb") as f:
-                data = f.read()
+            raw, gz, etag = _get_static_html()
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "public, max-age=300")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            accept_enc = (self.headers.get("Accept-Encoding") or "").lower()
+            use_gz = "gzip" in accept_enc
+            data = gz if use_gz else raw
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            if use_gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("ETag", etag)
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", "public, max-age=300")
             self.send_header("Connection", "close")
             self.end_headers()
             self._safe_write(data)
@@ -1237,6 +1339,9 @@ class Handler(BaseHTTPRequestHandler):
                 "ffmpeg": bool(FFMPEG_BIN),
                 "client_id_cached": cid_cached,
                 "cached": cached_count,
+                "search_cached": len(SEARCH_CACHE),
+                "active_ffmpeg": FFMPEG_ACTIVE,
+                "max_ffmpeg": MAX_FFMPEG_CONCURRENT,
             })
             return
 
@@ -1293,8 +1398,19 @@ class Handler(BaseHTTPRequestHandler):
             if not q:
                 self.send_json({"results": [], "count": 0})
                 return
+            client_ip = (self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or self.client_address[0])
+            if not _check_rate_limit(client_ip):
+                self.send_json({"error": "Too many requests, slow down a bit.", "results": []}, status=429)
+                return
+            cache_key = (q.lower(), max(1, min(limit, 50)))
+            cached_res = _search_cache_get(cache_key)
+            if cached_res is not None:
+                self.send_json({"results": cached_res, "count": len(cached_res), "cached": True})
+                return
             try:
                 results = search_soundcloud(q, limit=limit)
+                if results:
+                    _search_cache_set(cache_key, results)
                 self.send_json({"results": results, "count": len(results)})
             except ValueError as ve:
                 self.send_json({"error": str(ve), "results": []}, status=400)
@@ -1307,6 +1423,10 @@ class Handler(BaseHTTPRequestHandler):
             track_url = (qs.get("url", [""])[0] or "").strip()
             if not track_url:
                 self.send_json({"ok": False, "error": "Missing url"}, status=400)
+                return
+            client_ip = (self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or self.client_address[0])
+            if not _check_rate_limit(client_ip):
+                self.send_json({"ok": False, "error": "Too many requests"}, status=429)
                 return
             try:
                 stream_url, ctype, is_hls = resolve_audio_stream(track_url)
