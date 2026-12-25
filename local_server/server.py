@@ -28,7 +28,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-VERSION = "7.7"
+VERSION = "7.8"
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8787"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -815,7 +815,7 @@ def resolve_audio_stream(track_url, force_refresh=False, prefer_mp3=False):
 
 
 class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+    protocol_version = "HTTP/1.0"
 
     def log_message(self, fmt, *args):
         print(f"[{self.address_string()}] {fmt % args}", flush=True)
@@ -906,8 +906,11 @@ class Handler(BaseHTTPRequestHandler):
         cmd += [
             "-i", hls_url,
             "-vn",
+            "-ar", "44100",
+            "-ac", "2",
             "-c:a", "libmp3lame",
-            "-b:a", "192k",
+            "-b:a", "128k",
+            "-write_xing", "0",
             "-f", "mp3",
             "pipe:1",
         ]
@@ -968,20 +971,67 @@ class Handler(BaseHTTPRequestHandler):
             if self._stream_hls_via_ffmpeg(hls_url, head_only=head_only, start_sec=start_sec):
                 return True, ""
 
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Accept-Ranges", "none")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Connection", "close")
-        self.end_headers()
-
         if head_only:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "none")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Connection", "close")
+            self.end_headers()
             return True, ""
 
         urls_to_stream = ([init_url] if init_url else []) + segments
-        bytes_sent = 0
-        for seg_url in urls_to_stream:
+        first_seg_url = urls_to_stream[0]
+        if not is_allowed_host(first_seg_url):
+            return False, "DISALLOWED_SEG_HOST"
+
+        try:
+            first_resp = self._open_upstream(first_seg_url, range_header=None, head_only=False)
+        except Exception as e:
+            print(f"[hls-stitch] first segment error: {e}", flush=True)
+            return False, f"SEG_ERR:{e}"
+
+        with first_resp:
+            first_chunk = first_resp.read(32768)
+            if not first_chunk:
+                return False, "EMPTY_SEG"
+
+            is_real_mp3 = (
+                first_chunk.startswith(b"ID3")
+                or (len(first_chunk) >= 2 and first_chunk[0] == 0xFF and (first_chunk[1] & 0xE0) == 0xE0)
+            )
+            # If the playlist claims MP3 or we need MP3, but bytes are NOT MP3 (e.g. fMP4/AAC/TS), hand off to ffmpeg!
+            if not is_real_mp3 and FFMPEG_BIN:
+                if self._stream_hls_via_ffmpeg(hls_url, head_only=False, start_sec=start_sec):
+                    return True, ""
+
+            if is_real_mp3:
+                ctype = "audio/mpeg"
+
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "none")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            if not self._safe_write(first_chunk):
+                return True, ""
+            bytes_sent = len(first_chunk)
+
+            while True:
+                chunk = first_resp.read(32768)
+                if not chunk:
+                    break
+                bytes_sent += len(chunk)
+                if bytes_sent > MAX_AUDIO_STREAM_BYTES:
+                    return True, ""
+                if not self._safe_write(chunk):
+                    return True, ""
+
+        for seg_url in urls_to_stream[1:]:
             if not is_allowed_host(seg_url):
                 break
             try:
@@ -1146,6 +1196,29 @@ class Handler(BaseHTTPRequestHandler):
                 "client_id_cached": cid_cached,
                 "cached": cached_count,
             })
+            return
+
+        if parsed.path == "/api/diag":
+            track_url = (qs.get("url", [""])[0] or "").strip()
+            info = {
+                "version": VERSION,
+                "ffmpeg": bool(FFMPEG_BIN),
+                "ffmpeg_path": FFMPEG_BIN or "",
+                "yt_dlp": yt_dlp is not None,
+                "client_id_cached": bool(CLIENT_ID_STATE["value"]),
+            }
+            if track_url and is_allowed_host(track_url):
+                try:
+                    su, ct, ih = resolve_audio_stream(track_url, force_refresh=False, prefer_mp3=True)
+                    info["picked"] = {"content_type": ct, "is_hls": ih, "host": urllib.parse.urlparse(su).hostname}
+                    if not ih:
+                        with self._open_upstream(su, range_header="bytes=0-15") as r:
+                            head_bytes = r.read(16)
+                        info["first_bytes_hex"] = head_bytes.hex()
+                        info["is_mp3_magic"] = head_bytes.startswith(b"ID3") or (len(head_bytes) >= 2 and head_bytes[0] == 0xFF and (head_bytes[1] & 0xE0) == 0xE0)
+                except Exception as e:
+                    info["error"] = str(e)
+            self.send_json(info)
             return
 
         if parsed.path == "/api/library":
