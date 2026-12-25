@@ -838,6 +838,7 @@ input[type="range"]::-webkit-slider-thumb {
 
 <audio id="audioEl" preload="auto"></audio>
 
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js" defer></script>
 <script>
 const audio = document.getElementById("audioEl");
 const searchInput = document.getElementById("searchInput");
@@ -1437,7 +1438,11 @@ async function playTrack(item) {
     return;
   }
 
-  // Browser mode: Web Audio EQ + Compressor
+  // Browser mode: Web Audio EQ + Compressor + HLS fallback
+  if (window._hlsInst) {
+    try { window._hlsInst.destroy(); } catch (e) {}
+    window._hlsInst = null;
+  }
   initAudioGraph();
   setStatus(true, `Подключаю поток: ${item.title}`);
   audio.src = `/api/stream?url=${encodeURIComponent(item.url)}`;
@@ -1451,7 +1456,7 @@ async function playTrack(item) {
     try {
       const r = await fetch(`/api/resolve?url=${encodeURIComponent(item.url)}`);
       const d = await r.json();
-      if (d.ok && !d.is_hls && d.stream_url) {
+      if (d.ok && d.stream_url && !d.is_hls) {
         audio.src = d.stream_url;
         await audio.play();
         playbackState = "playing";
@@ -1460,7 +1465,36 @@ async function playTrack(item) {
         renderList();
         return;
       }
-      throw new Error(d.error || "Нет прямого MP3 потока");
+      if (d.ok && d.stream_url && d.is_hls) {
+        if (window.Hls && window.Hls.isSupported()) {
+          const hls = new window.Hls({ enableWorker: false });
+          window._hlsInst = hls;
+          hls.loadSource(d.stream_url);
+          hls.attachMedia(audio);
+          await new Promise((resolve, reject) => {
+            hls.on(window.Hls.Events.MANIFEST_PARSED, () => resolve());
+            hls.on(window.Hls.Events.ERROR, (_, data) => {
+              if (data && data.fatal) reject(new Error(data.details || "HLS error"));
+            });
+          });
+          await audio.play();
+          playbackState = "playing";
+          setPlayButtonVisual();
+          setStatus(false, `● Играет (HLS): ${item.title}`, "ok");
+          renderList();
+          return;
+        }
+        if (audio.canPlayType("application/vnd.apple.mpegurl")) {
+          audio.src = d.stream_url;
+          await audio.play();
+          playbackState = "playing";
+          setPlayButtonVisual();
+          setStatus(false, `● Играет (HLS): ${item.title}`, "ok");
+          renderList();
+          return;
+        }
+      }
+      throw new Error(d.error || "Сервер не смог отдать аудиопоток (обнови server.py до v7.2)");
     } catch (err2) {
       playbackState = "error";
       setPlayButtonVisual();
