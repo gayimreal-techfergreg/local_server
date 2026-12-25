@@ -28,13 +28,20 @@ try:
 except ImportError:
     yt_dlp = None
 
-VERSION = "7.9"
+VERSION = "8.0"
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8787"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_HTML = os.path.join(BASE_DIR, "static", "index.html")
 LIBRARY_FILE = os.path.join(BASE_DIR, "library.json")
 LAST_FFMPEG_ERROR = ""
+
+FX_FILTERS = {
+    "water": "lowpass=f=380:poles=2,volume=0.88",
+    "room": "aecho=0.8:0.86:55|115:0.32|0.18",
+    "water_room": "aecho=0.8:0.86:55|115:0.30|0.16,lowpass=f=380:poles=2,volume=0.88",
+    "muffled": "lowpass=f=900:poles=2",
+}
 
 
 def _ffmpeg_has_mp3(exe_path):
@@ -903,7 +910,7 @@ class Handler(BaseHTTPRequestHandler):
         )
         return urllib.request.urlopen(req, timeout=20)
 
-    def _stream_hls_via_ffmpeg(self, hls_url, head_only=False, start_sec=0.0):
+    def _stream_hls_via_ffmpeg(self, hls_url, head_only=False, start_sec=0.0, fx=""):
         if head_only:
             self.send_response(200)
             self.send_header("Content-Type", "audio/mpeg")
@@ -927,8 +934,11 @@ class Handler(BaseHTTPRequestHandler):
         ]
         if start_sec and start_sec > 0.5:
             cmd += ["-ss", f"{float(start_sec):.2f}"]
+        af_filter = FX_FILTERS.get((fx or "").strip().lower(), "")
+        cmd += ["-vn"]
+        if af_filter:
+            cmd += ["-af", af_filter]
         cmd += [
-            "-vn",
             "-ar", "44100",
             "-ac", "2",
             "-c:a", "libmp3lame",
@@ -979,7 +989,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-    def _stream_hls_mp3_segments(self, hls_url, fallback_ctype, head_only=False, start_sec=0.0):
+    def _stream_hls_mp3_segments(self, hls_url, fallback_ctype, head_only=False, start_sec=0.0, fx=""):
         """Pure-Python HLS segment stitcher with ?start=<sec> segment seeking."""
         playlist_text = http_get_text(hls_url, timeout=15)
         init_url, segments, is_encrypted, is_mp3_like, _ = parse_m3u8_segments(playlist_text, hls_url, start_sec=start_sec)
@@ -993,7 +1003,7 @@ class Handler(BaseHTTPRequestHandler):
         ctype = "audio/mpeg" if is_mp3_like else (fallback_ctype or "audio/mp4")
         if init_url and FFMPEG_BIN:
             # Prefer ffmpeg for fMP4 -> MP3 so GMod BASS plays it seamlessly
-            if self._stream_hls_via_ffmpeg(hls_url, head_only=head_only, start_sec=start_sec):
+            if self._stream_hls_via_ffmpeg(hls_url, head_only=head_only, start_sec=start_sec, fx=fx):
                 return True, ""
 
         if head_only:
@@ -1028,7 +1038,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             # If the playlist claims MP3 or we need MP3, but bytes are NOT MP3 (e.g. fMP4/AAC/TS), hand off to ffmpeg!
             if not is_real_mp3 and FFMPEG_BIN:
-                if self._stream_hls_via_ffmpeg(hls_url, head_only=False, start_sec=start_sec):
+                if self._stream_hls_via_ffmpeg(hls_url, head_only=False, start_sec=start_sec, fx=fx):
                     return True, ""
 
             if is_real_mp3:
@@ -1083,6 +1093,9 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             start_sec = 0.0
         prefer_mp3 = (qs.get("format", [""])[0] or "").strip().lower() == "mp3"
+        fx = (qs.get("fx", [""])[0] or "").strip().lower()
+        if fx not in FX_FILTERS:
+            fx = ""
         if not track_url or not is_allowed_host(track_url):
             self.send_json({"error": "Invalid or disallowed URL"}, status=400)
             return
@@ -1095,30 +1108,34 @@ class Handler(BaseHTTPRequestHandler):
             if is_hls:
                 # For GMod BASS (?format=mp3), non-MP3 HLS (fMP4/AAC/Opus) MUST be transcoded via ffmpeg
                 is_non_mp3_hls = ("mp4" in (fallback_ctype or "")) or ("ogg" in (fallback_ctype or ""))
-                if is_non_mp3_hls:
-                    if FFMPEG_BIN and self._stream_hls_via_ffmpeg(direct_url, head_only=head_only, start_sec=start_sec):
+                if is_non_mp3_hls or fx:
+                    if FFMPEG_BIN and self._stream_hls_via_ffmpeg(direct_url, head_only=head_only, start_sec=start_sec, fx=fx):
                         return
                     if prefer_mp3:
                         self.send_json({"error": "MP3_REQUIRED_NO_FFMPEG", "hls_url": direct_url}, status=422)
                         return
                 try:
-                    ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only, start_sec=start_sec)
+                    ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only, start_sec=start_sec, fx=fx)
                     if ok:
                         return
                 except urllib.error.HTTPError as he:
                     if he.code in (401, 403, 404, 410):
                         cache_delete(track_url)
                         direct_url, fallback_ctype, is_hls = resolve_audio_stream(track_url, force_refresh=True, prefer_mp3=prefer_mp3)
-                        ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only, start_sec=start_sec)
+                        ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only, start_sec=start_sec, fx=fx)
                         if ok:
                             return
                     else:
                         reason = f"HTTP_{he.code}"
 
-                if FFMPEG_BIN and self._stream_hls_via_ffmpeg(direct_url, head_only=head_only, start_sec=start_sec):
+                if FFMPEG_BIN and self._stream_hls_via_ffmpeg(direct_url, head_only=head_only, start_sec=start_sec, fx=fx):
                     return
                 self.send_json({"error": reason or "HLS_ONLY", "hls_url": direct_url}, status=422)
                 return
+
+            if fx and FFMPEG_BIN:
+                if self._stream_hls_via_ffmpeg(direct_url, head_only=head_only, start_sec=start_sec, fx=fx):
+                    return
 
             try:
                 resp = self._open_upstream(direct_url, range_header=range_header, head_only=head_only)
@@ -1127,7 +1144,7 @@ class Handler(BaseHTTPRequestHandler):
                     cache_delete(track_url)
                     direct_url, fallback_ctype, is_hls = resolve_audio_stream(track_url, force_refresh=True, prefer_mp3=prefer_mp3)
                     if is_hls:
-                        ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only, start_sec=start_sec)
+                        ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only, start_sec=start_sec, fx=fx)
                         if ok:
                             return
                         self.send_json({"error": reason or "HLS_ONLY", "hls_url": direct_url}, status=422)
