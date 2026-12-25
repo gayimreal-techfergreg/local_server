@@ -28,7 +28,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-VERSION = "7.2"
+VERSION = "7.5"
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8787"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -374,11 +374,13 @@ def _resolve_transcodings(track_obj, cid):
     return (None, None, False)
 
 
-def parse_m3u8_segments(playlist_text, base_url):
-    """Returns (init_url, [segment_urls], is_encrypted, is_mp3_like)."""
+def parse_m3u8_segments(playlist_text, base_url, start_sec=0.0):
+    """Returns (init_url, [segment_urls], is_encrypted, is_mp3_like, total_dur)."""
     init_url = None
-    segments = []
+    raw_segments = []
     is_encrypted = False
+    pending_dur = 0.0
+    total_dur = 0.0
 
     for raw_line in playlist_text.splitlines():
         line = raw_line.strip()
@@ -393,18 +395,38 @@ def parse_m3u8_segments(playlist_text, base_url):
             if m:
                 init_url = urllib.parse.urljoin(base_url, m.group(1))
             continue
+        if line.startswith("#EXTINF:"):
+            try:
+                dur_part = line.split(":", 1)[1].split(",", 1)[0].strip()
+                pending_dur = max(0.0, float(dur_part))
+            except Exception:
+                pending_dur = 0.0
+            continue
         if line.startswith("#"):
             continue
         seg_url = urllib.parse.urljoin(base_url, line)
-        segments.append(seg_url)
-        if len(segments) >= MAX_HLS_SEGMENTS:
+        raw_segments.append((seg_url, pending_dur))
+        total_dur += pending_dur
+        pending_dur = 0.0
+        if len(raw_segments) >= MAX_HLS_SEGMENTS:
             break
+
+    if start_sec > 0.5 and raw_segments:
+        elapsed = 0.0
+        kept = []
+        for seg_url, seg_dur in raw_segments:
+            if elapsed + seg_dur > start_sec or seg_dur <= 0:
+                kept.append(seg_url)
+            elapsed += seg_dur
+        segments = kept if kept else [raw_segments[-1][0]]
+    else:
+        segments = [u for u, _ in raw_segments]
 
     is_mp3_like = bool(segments) and all(
         (".mp3" in u.lower().split("?", 1)[0]) or (".mpeg" in u.lower().split("?", 1)[0])
         for u in segments[:5]
     )
-    return init_url, segments, is_encrypted, is_mp3_like
+    return init_url, segments, is_encrypted, is_mp3_like, total_dur
 
 
 def search_via_api_v2(query, limit=25):
@@ -828,7 +850,7 @@ class Handler(BaseHTTPRequestHandler):
         )
         return urllib.request.urlopen(req, timeout=20)
 
-    def _stream_hls_via_ffmpeg(self, hls_url, head_only=False):
+    def _stream_hls_via_ffmpeg(self, hls_url, head_only=False, start_sec=0.0):
         if head_only:
             self.send_response(200)
             self.send_header("Content-Type", "audio/mpeg")
@@ -843,6 +865,10 @@ class Handler(BaseHTTPRequestHandler):
             FFMPEG_BIN,
             "-loglevel", "error",
             "-user_agent", BROWSER_UA,
+        ]
+        if start_sec and start_sec > 0.5:
+            cmd += ["-ss", f"{float(start_sec):.2f}"]
+        cmd += [
             "-i", hls_url,
             "-vn",
             "-c:a", "libmp3lame",
@@ -890,10 +916,10 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-    def _stream_hls_mp3_segments(self, hls_url, fallback_ctype, head_only=False):
-        """Pure-Python HLS segment stitcher for SoundCloud non-encrypted MP3/AAC HLS."""
+    def _stream_hls_mp3_segments(self, hls_url, fallback_ctype, head_only=False, start_sec=0.0):
+        """Pure-Python HLS segment stitcher with ?start=<sec> segment seeking."""
         playlist_text = http_get_text(hls_url, timeout=15)
-        init_url, segments, is_encrypted, is_mp3_like = parse_m3u8_segments(playlist_text, hls_url)
+        init_url, segments, is_encrypted, is_mp3_like, _ = parse_m3u8_segments(playlist_text, hls_url, start_sec=start_sec)
 
         if is_encrypted:
             return False, "HLS_ENCRYPTED"
@@ -904,7 +930,7 @@ class Handler(BaseHTTPRequestHandler):
         ctype = "audio/mpeg" if is_mp3_like else (fallback_ctype or "audio/mp4")
         if init_url and FFMPEG_BIN:
             # Prefer ffmpeg for fMP4 -> MP3 so GMod BASS plays it seamlessly
-            if self._stream_hls_via_ffmpeg(hls_url, head_only=head_only):
+            if self._stream_hls_via_ffmpeg(hls_url, head_only=head_only, start_sec=start_sec):
                 return True, ""
 
         self.send_response(200)
@@ -942,6 +968,10 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_stream(self, parsed, head_only=False):
         qs = urllib.parse.parse_qs(parsed.query)
         track_url = (qs.get("url", [""])[0] or "").strip()
+        try:
+            start_sec = max(0.0, min(float(qs.get("start", ["0"])[0] or 0), 36000.0))
+        except Exception:
+            start_sec = 0.0
         if not track_url or not is_allowed_host(track_url):
             self.send_json({"error": "Invalid or disallowed URL"}, status=400)
             return
@@ -954,17 +984,17 @@ class Handler(BaseHTTPRequestHandler):
             if is_hls:
                 # 1. Try pure-Python stitching for plain MP3 HLS (or ffmpeg when installed for AAC/fMP4)
                 if FFMPEG_BIN and ("mp4" in (fallback_ctype or "") or "ogg" in (fallback_ctype or "")):
-                    if self._stream_hls_via_ffmpeg(direct_url, head_only=head_only):
+                    if self._stream_hls_via_ffmpeg(direct_url, head_only=head_only, start_sec=start_sec):
                         return
                 try:
-                    ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only)
+                    ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only, start_sec=start_sec)
                     if ok:
                         return
                 except urllib.error.HTTPError as he:
                     if he.code in (401, 403, 404, 410):
                         cache_delete(track_url)
                         direct_url, fallback_ctype, is_hls = resolve_audio_stream(track_url, force_refresh=True)
-                        ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only)
+                        ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only, start_sec=start_sec)
                         if ok:
                             return
                     else:
@@ -982,7 +1012,7 @@ class Handler(BaseHTTPRequestHandler):
                     cache_delete(track_url)
                     direct_url, fallback_ctype, is_hls = resolve_audio_stream(track_url, force_refresh=True)
                     if is_hls:
-                        ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only)
+                        ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only, start_sec=start_sec)
                         if ok:
                             return
                         self.send_json({"error": reason or "HLS_ONLY", "hls_url": direct_url}, status=422)
