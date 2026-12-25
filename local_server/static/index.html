@@ -1126,11 +1126,22 @@ function playTrackFromList(list, idx) {
 
 function playTrack(item) {
   if (!item) return;
-  initAudioGraph();
   currentTrack = item;
   nowTitle.textContent = item.title;
   nowArtist.textContent = item.artist;
   nowArt.src = item.thumbnail || "";
+
+  // If opened inside GMod 3D Radio menu, hand playback off to GMod's 3D BASS engine
+  if (window.gmodRadio && typeof window.gmodRadio.onPlay === "function") {
+    try { audio.pause(); } catch (e) {}
+    window.gmodRadio.onPlay(item.url, item.title);
+    playPauseBtn.textContent = "❚❚";
+    setLoading(false, `● 3D Радио играет: ${item.title}`);
+    renderList();
+    return;
+  }
+
+  initAudioGraph();
   setLoading(true, `Подключаю поток: ${item.title}`);
   audio.src = `/api/stream?url=${encodeURIComponent(item.url)}`;
   audio.play().then(() => {
@@ -1231,6 +1242,18 @@ searchInput.onkeydown = (e) => { if (e.key === "Enter") doSearch(); };
 loadMoreBtn.onclick = () => doSearch(Math.min(40, currentLimit + 15));
 
 playPauseBtn.onclick = () => {
+  if (window.gmodRadio && typeof window.gmodRadio.onStop === "function") {
+    if (playPauseBtn.textContent === "❚❚") {
+      window.gmodRadio.onStop();
+      playPauseBtn.textContent = "▶";
+      setLoading(false, "3D Радио на паузе.");
+    } else if (currentTrack) {
+      window.gmodRadio.onPlay(currentTrack.url, currentTrack.title);
+      playPauseBtn.textContent = "❚❚";
+      setLoading(false, `● 3D Радио играет: ${currentTrack.title}`);
+    }
+    return;
+  }
   initAudioGraph();
   if (!audio.src) return;
   if (audio.paused) audio.play(); else audio.pause();
