@@ -30,7 +30,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-VERSION = "8.1"
+VERSION = "8.2"
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8787"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -953,6 +953,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in ("/ping", "/healthz", "/api/health"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", "2")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
         if parsed.path in ("/", "/index.html"):
             if not os.path.exists(STATIC_HTML):
                 self.send_error(404, "index.html not found")
@@ -1291,6 +1299,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path in ("/ping", "/healthz"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", "2")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self._safe_write(b"ok")
+            return
 
         if parsed.path == "/favicon.ico":
             self.send_response(204)
