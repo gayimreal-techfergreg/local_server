@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>SC Studio Player</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/remixicon@4.6.0/fonts/remixicon.css">
 <style>
 :root {
   --bg: #09090d;
@@ -665,6 +666,14 @@ input[type="range"]::-webkit-slider-thumb {
 }
 .modal-item:hover { background: rgba(255, 85, 0, 0.16); border-color: var(--accent); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+.ri-icon { font-size: 15px; line-height: 1; vertical-align: middle; }
+.nav-item .nav-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+.nav-item .nav-left i { font-size: 14px; flex-shrink: 0; color: var(--dim); }
+.nav-item.active .nav-left i { color: var(--accent-2); }
+.play-btn { display: inline-flex; align-items: center; justify-content: center; }
+.play-btn i { font-size: 18px; line-height: 1; }
+.btn i { margin-right: 4px; font-size: 13px; vertical-align: -1px; }
 </style>
 </head>
 <body>
@@ -687,12 +696,12 @@ input[type="range"]::-webkit-slider-thumb {
   <!-- Left Library Sidebar -->
   <div class="sidebar">
     <div class="side-label"><span>Библиотека</span></div>
-    <div id="navSearch" class="nav-item active"><span class="nav-name">⌕ Поиск</span><span id="cntSearch" class="nav-count">0</span></div>
-    <div id="navFavs" class="nav-item"><span class="nav-name">★ Избранное</span><span id="cntFavs" class="nav-count">0</span></div>
+    <div id="navSearch" class="nav-item active"><span class="nav-left"><i class="ri-search-line"></i><span class="nav-name">Поиск</span></span><span id="cntSearch" class="nav-count">0</span></div>
+    <div id="navFavs" class="nav-item"><span class="nav-left"><i class="ri-star-fill"></i><span class="nav-name">Избранное</span></span><span id="cntFavs" class="nav-count">0</span></div>
 
     <div class="side-label">
       <span>Плейлисты</span>
-      <button id="newPlBtn" class="btn btn-sm" style="padding:2px 7px;" title="Создать плейлист">+</button>
+      <button id="newPlBtn" class="btn btn-sm" style="padding:2px 7px;" title="Создать плейлист"><i class="ri-add-line" style="margin:0;"></i></button>
     </div>
     <div id="plNavList"></div>
 
@@ -784,11 +793,11 @@ input[type="range"]::-webkit-slider-thumb {
     </div>
   </div>
   <div class="transport-btns">
-    <button id="shuffleBtn" class="icon-btn" title="Shuffle">⇄</button>
-    <button id="prevBtn" class="icon-btn" title="Предыдущий">⏮</button>
-    <button id="playPauseBtn" class="play-btn" title="Play / Pause">▶</button>
-    <button id="nextBtn" class="icon-btn" title="Следующий">⏭</button>
-    <button id="repeatBtn" class="icon-btn" title="Повтор: выкл">↻</button>
+    <button id="shuffleBtn" class="icon-btn" title="Shuffle"><i class="ri-shuffle-line"></i></button>
+    <button id="prevBtn" class="icon-btn" title="Предыдущий"><i class="ri-skip-back-fill"></i></button>
+    <button id="playPauseBtn" class="play-btn" title="Play / Pause"><i class="ri-play-fill"></i></button>
+    <button id="nextBtn" class="icon-btn" title="Следующий"><i class="ri-skip-forward-fill"></i></button>
+    <button id="repeatBtn" class="icon-btn" title="Повтор: выкл"><i class="ri-repeat-2-line"></i></button>
   </div>
   <div class="seek-wrap">
     <span id="curTime">0:00</span>
@@ -796,7 +805,7 @@ input[type="range"]::-webkit-slider-thumb {
     <span id="totTime">0:00</span>
   </div>
   <div class="vol-wrap">
-    <button id="muteBtn" class="icon-btn" style="font-size:13px;" title="Mute">🔊</button>
+    <button id="muteBtn" class="icon-btn" title="Mute"><i class="ri-volume-up-line"></i></button>
     <input id="volBar" type="range" min="0" max="1" step="0.01" value="0.8">
   </div>
 </div>
@@ -887,6 +896,7 @@ let currentTrack = null;
 let playbackState = "stopped"; // "stopped" | "loading" | "playing" | "paused" | "error"
 let currentPos = 0;
 let currentDur = 0;
+let seekBase = 0;
 let isSeeking = false;
 let shuffleOn = false;
 let repeatMode = 0; // 0: off, 1: all, 2: one
@@ -1123,10 +1133,29 @@ function drawViz() {
   frame();
 }
 
+function sanitizeSec(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0 || n > 36000) return 0;
+  return n;
+}
+
+function getEffectiveDuration(reportedDur) {
+  const metaDur = currentTrack ? sanitizeSec(currentTrack.duration) : 0;
+  const rep = sanitizeSec(reportedDur);
+  // Ignore Infinity, NaN, negative, 0, or bogus giant numbers (> 2.5x metadata)
+  if (rep > 0 && (metaDur === 0 || rep <= metaDur * 2.5 + 30)) {
+    return rep;
+  }
+  return metaDur;
+}
+
 function fmtTime(sec) {
-  if (!sec || isNaN(sec) || sec < 0) return "0:00";
-  sec = Math.floor(sec);
-  return Math.floor(sec / 60) + ":" + ((sec % 60) < 10 ? "0" : "") + (sec % 60);
+  const s = Math.floor(sanitizeSec(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return h + ":" + (m < 10 ? "0" : "") + m + ":" + (rem < 10 ? "0" : "") + rem;
+  return m + ":" + (rem < 10 ? "0" : "") + rem;
 }
 
 function isFav(url) { return library.favorites.some(x => x.url === url); }
@@ -1147,17 +1176,20 @@ function setStatus(flag, msg, tone) {
 }
 
 function setPlayButtonVisual() {
-  playPauseBtn.textContent = (playbackState === "playing" || playbackState === "loading") ? "❚❚" : "▶";
+  const icon = (playbackState === "playing" || playbackState === "loading") ? "ri-pause-fill" : "ri-play-fill";
+  playPauseBtn.innerHTML = `<i class="${icon}"></i>`;
 }
 
 function updateProgressUI(pos, dur) {
-  currentPos = Math.max(0, Number(pos) || 0);
-  currentDur = Math.max(0, Number(dur) || 0);
+  const cleanDur = getEffectiveDuration(dur);
+  const cleanPos = sanitizeSec(pos);
+  currentDur = cleanDur;
+  currentPos = cleanDur > 0 ? Math.min(cleanPos, cleanDur) : cleanPos;
   if (!isSeeking) {
-    seekBar.value = currentDur > 0 ? Math.min(100, (currentPos / currentDur) * 100) : 0;
+    seekBar.value = cleanDur > 0 ? Math.min(100, (currentPos / cleanDur) * 100) : 0;
     curTime.textContent = fmtTime(currentPos);
   }
-  totTime.textContent = fmtTime(currentDur);
+  totTime.textContent = fmtTime(cleanDur);
 }
 
 // Public Lua -> JS bridge for GMod
@@ -1219,15 +1251,21 @@ function renderSidebar() {
     const el = document.createElement("div");
     el.className = "nav-item" + (activeView === pl.id ? " active" : "");
 
+    const leftWrap = document.createElement("span");
+    leftWrap.className = "nav-left";
+    const ic = document.createElement("i");
+    ic.className = "ri-play-list-fill";
     const nameSpan = document.createElement("span");
     nameSpan.className = "nav-name";
-    nameSpan.textContent = "♫ " + pl.name;
+    nameSpan.textContent = pl.name;
+    leftWrap.appendChild(ic);
+    leftWrap.appendChild(nameSpan);
 
     const cntSpan = document.createElement("span");
     cntSpan.className = "nav-count";
     cntSpan.textContent = String(pl.tracks.length);
 
-    el.appendChild(nameSpan);
+    el.appendChild(leftWrap);
     el.appendChild(cntSpan);
     el.onclick = () => { activeView = pl.id; renderSidebar(); renderList(); };
     plNavList.appendChild(el);
@@ -1246,7 +1284,7 @@ function renderList() {
     if (items.length) {
       const bPlayAll = document.createElement("button");
       bPlayAll.className = "btn btn-sm btn-accent";
-      bPlayAll.textContent = "▶ Играть всё";
+      bPlayAll.innerHTML = '<i class="ri-play-fill"></i>Играть всё';
       bPlayAll.onclick = () => playTrackFromList(items, 0);
       feedActions.appendChild(bPlayAll);
     }
@@ -1254,7 +1292,7 @@ function renderList() {
     feedTitle.textContent = pl.name;
     const bPlayAll = document.createElement("button");
     bPlayAll.className = "btn btn-sm btn-accent";
-    bPlayAll.textContent = "▶ Играть всё";
+    bPlayAll.innerHTML = '<i class="ri-play-fill"></i>Играть всё';
     bPlayAll.onclick = () => { if (pl.tracks.length) playTrackFromList(pl.tracks, 0); };
 
     const bRen = document.createElement("button");
@@ -1300,7 +1338,7 @@ function renderList() {
     const desc = document.createTextNode(
       activeView === "search"
         ? "Введи название трека/артиста или вставь прямую ссылку на трек/плейлист SoundCloud."
-        : "Добавляй треки кнопкой ★ или + прямо из поиска."
+        : "Добавляй треки в избранное или плейлист прямо из поиска."
     );
     empty.appendChild(strong);
     empty.appendChild(desc);
@@ -1321,7 +1359,7 @@ function renderList() {
     img.onerror = () => { img.style.visibility = "hidden"; };
     const overlay = document.createElement("div");
     overlay.className = "thumb-play";
-    overlay.textContent = (isAct && playbackState === "playing") ? "❚❚" : "▶";
+    overlay.innerHTML = (isAct && playbackState === "playing") ? '<i class="ri-pause-fill"></i>' : '<i class="ri-play-fill"></i>';
     thumbWrap.appendChild(img);
     thumbWrap.appendChild(overlay);
 
@@ -1343,13 +1381,13 @@ function renderList() {
     const addBtn = document.createElement("button");
     addBtn.className = "icon-btn";
     addBtn.title = "Добавить в плейлист";
-    addBtn.textContent = "+";
+    addBtn.innerHTML = '<i class="ri-add-line"></i>';
     addBtn.onclick = (e) => { e.stopPropagation(); openAddModal(item); };
 
     const favBtn = document.createElement("button");
     favBtn.className = "icon-btn" + (isFav(item.url) ? " saved" : "");
     favBtn.title = "В избранное";
-    favBtn.textContent = isFav(item.url) ? "★" : "☆";
+    favBtn.innerHTML = isFav(item.url) ? '<i class="ri-star-fill"></i>' : '<i class="ri-star-line"></i>';
     favBtn.onclick = (e) => { e.stopPropagation(); toggleFavorite(item); };
 
     row.onclick = () => playTrackFromList(items, idx);
@@ -1363,7 +1401,7 @@ function renderList() {
       const rmBtn = document.createElement("button");
       rmBtn.className = "icon-btn";
       rmBtn.title = "Убрать из плейлиста";
-      rmBtn.textContent = "×";
+      rmBtn.innerHTML = '<i class="ri-close-line"></i>';
       rmBtn.onclick = (e) => {
         e.stopPropagation();
         pl.tracks = pl.tracks.filter(t => t.url !== item.url);
@@ -1396,7 +1434,7 @@ function openAddModal(item) {
     const s1 = document.createElement("span");
     s1.textContent = pl.name;
     const s2 = document.createElement("span");
-    s2.textContent = exists ? "Добавлен" : "+";
+    s2.innerHTML = exists ? '<i class="ri-check-line" style="color:var(--green);"></i>' : '<i class="ri-add-line"></i>';
 
     el.appendChild(s1);
     el.appendChild(s2);
@@ -1422,6 +1460,7 @@ function playTrackFromList(list, idx) {
 async function playTrack(item) {
   if (!item) return;
   currentTrack = item;
+  seekBase = 0;
   nowTitle.textContent = item.title;
   nowArtist.textContent = item.artist || "SoundCloud";
   nowArt.src = item.thumbnail || "";
@@ -1450,7 +1489,7 @@ async function playTrack(item) {
     await audio.play();
     playbackState = "playing";
     setPlayButtonVisual();
-    setStatus(false, `● Играет (EQ/FX): ${item.title}`, "ok");
+    setStatus(false, `Играет (EQ/FX): ${item.title}`, "ok");
     renderList();
   } catch (err1) {
     try {
@@ -1461,7 +1500,7 @@ async function playTrack(item) {
         await audio.play();
         playbackState = "playing";
         setPlayButtonVisual();
-        setStatus(false, `● Играет (прямой CDN): ${item.title}`, "ok");
+        setStatus(false, `Играет (прямой CDN): ${item.title}`, "ok");
         renderList();
         return;
       }
@@ -1480,7 +1519,7 @@ async function playTrack(item) {
           await audio.play();
           playbackState = "playing";
           setPlayButtonVisual();
-          setStatus(false, `● Играет (HLS): ${item.title}`, "ok");
+          setStatus(false, `Играет (HLS): ${item.title}`, "ok");
           renderList();
           return;
         }
@@ -1489,7 +1528,7 @@ async function playTrack(item) {
           await audio.play();
           playbackState = "playing";
           setPlayButtonVisual();
-          setStatus(false, `● Играет (HLS): ${item.title}`, "ok");
+          setStatus(false, `Играет (HLS): ${item.title}`, "ok");
           renderList();
           return;
         }
@@ -1674,12 +1713,12 @@ shuffleBtn.onclick = () => { shuffleOn = !shuffleOn; shuffleBtn.classList.toggle
 repeatBtn.onclick = () => {
   repeatMode = (repeatMode + 1) % 3;
   repeatBtn.classList.toggle("on", repeatMode > 0);
-  repeatBtn.textContent = repeatMode === 2 ? "↻¹" : "↻";
+  repeatBtn.innerHTML = repeatMode === 2 ? '<i class="ri-repeat-one-line"></i>' : '<i class="ri-repeat-2-line"></i>';
   repeatBtn.title = repeatMode === 0 ? "Повтор: выкл" : (repeatMode === 1 ? "Повтор: всё" : "Повтор: 1 трек");
 };
 muteBtn.onclick = () => {
   isMuted = !isMuted;
-  muteBtn.textContent = isMuted ? "🔇" : "🔊";
+  muteBtn.innerHTML = isMuted ? '<i class="ri-volume-mute-line"></i>' : '<i class="ri-volume-up-line"></i>';
   applyVolumeToEngine();
 };
 
@@ -1698,32 +1737,44 @@ audio.onerror = () => {
   setStatus(false, "Ошибка аудиопотока в браузере.", "error");
 };
 audio.ontimeupdate = () => {
-  if (!isGMod() && audio.duration && !isNaN(audio.duration)) {
-    updateProgressUI(audio.currentTime, audio.duration);
+  if (!isGMod()) {
+    updateProgressUI(seekBase + sanitizeSec(audio.currentTime), audio.duration);
   }
 };
 
 seekBar.onmousedown = () => { isSeeking = true; };
 seekBar.ontouchstart = () => { isSeeking = true; };
 seekBar.oninput = () => {
-  if (currentDur > 0) {
-    curTime.textContent = fmtTime((parseFloat(seekBar.value) / 100) * currentDur);
+  const dur = getEffectiveDuration(currentDur);
+  if (dur > 0) {
+    curTime.textContent = fmtTime((parseFloat(seekBar.value) / 100) * dur);
   }
 };
 seekBar.onchange = () => {
   isSeeking = false;
-  if (currentDur <= 0) return;
-  const target = (parseFloat(seekBar.value) / 100) * currentDur;
+  const dur = getEffectiveDuration(currentDur);
+  if (dur <= 0 || !currentTrack) return;
+  const target = Math.max(0, Math.min(dur - 0.5, (parseFloat(seekBar.value) / 100) * dur));
   if (isGMod() && typeof window.gmodPlayer.onSeek === "function") {
+    currentPos = target;
+    curTime.textContent = fmtTime(target);
     window.gmodPlayer.onSeek(target);
-  } else if (!isGMod() && audio.duration && !isNaN(audio.duration)) {
-    audio.currentTime = target;
+  } else if (!isGMod()) {
+    if (Number.isFinite(audio.duration) && audio.duration > 0 && audio.seekable && audio.seekable.length > 0 && seekBase === 0) {
+      audio.currentTime = Math.min(audio.duration - 0.5, target);
+    } else {
+      // HLS / non-seekable stream: reload from server ?start=<sec>
+      seekBase = Math.floor(target);
+      audio.src = `/api/stream?url=${encodeURIComponent(currentTrack.url)}&start=${seekBase}`;
+      audio.play().catch(() => {});
+      updateProgressUI(seekBase, dur);
+    }
   }
 };
 
 volBar.oninput = () => {
   isMuted = false;
-  muteBtn.textContent = "🔊";
+  muteBtn.innerHTML = '<i class="ri-volume-up-line"></i>';
   applyVolumeToEngine();
   saveDSPState();
 };
