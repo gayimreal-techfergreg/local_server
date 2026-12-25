@@ -28,21 +28,39 @@ try:
 except ImportError:
     yt_dlp = None
 
-VERSION = "7.8"
+VERSION = "7.9"
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8787"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_HTML = os.path.join(BASE_DIR, "static", "index.html")
 LIBRARY_FILE = os.path.join(BASE_DIR, "library.json")
+LAST_FFMPEG_ERROR = ""
+
+
+def _ffmpeg_has_mp3(exe_path):
+    if not exe_path:
+        return False
+    try:
+        r = subprocess.run([exe_path, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=6)
+        return "libmp3lame" in (r.stdout or "")
+    except Exception:
+        return False
+
+
 def find_ffmpeg():
-    path = shutil.which("ffmpeg")
-    if path:
-        return path
+    candidates = []
+    sys_ff = shutil.which("ffmpeg")
+    if sys_ff:
+        candidates.append(sys_ff)
     try:
         import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        candidates.append(imageio_ffmpeg.get_ffmpeg_exe())
     except Exception:
-        return None
+        pass
+    for c in candidates:
+        if _ffmpeg_has_mp3(c):
+            return c
+    return candidates[0] if candidates else None
 
 
 FFMPEG_BIN = find_ffmpeg()
@@ -896,15 +914,20 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return True
 
+        global LAST_FFMPEG_ERROR
         cmd = [
             FFMPEG_BIN,
+            "-hide_banner",
             "-loglevel", "error",
             "-user_agent", BROWSER_UA,
+            "-headers", "Origin: https://soundcloud.com\r\nReferer: https://soundcloud.com/\r\n",
+            "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
+            "-allowed_extensions", "ALL",
+            "-i", hls_url,
         ]
         if start_sec and start_sec > 0.5:
             cmd += ["-ss", f"{float(start_sec):.2f}"]
         cmd += [
-            "-i", hls_url,
             "-vn",
             "-ar", "44100",
             "-ac", "2",
@@ -916,11 +939,13 @@ class Handler(BaseHTTPRequestHandler):
         ]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            first = proc.stdout.read(8192)
+            first = proc.stdout.read(4096)
             if not first:
                 err = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                LAST_FFMPEG_ERROR = err[:500]
                 print(f"[hls-ffmpeg] failed: {err}", flush=True)
                 return False
+            LAST_FFMPEG_ERROR = ""
 
             self.send_response(200)
             self.send_header("Content-Type", "audio/mpeg")
@@ -1090,7 +1115,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         reason = f"HTTP_{he.code}"
 
-                if FFMPEG_BIN and self._stream_hls_via_ffmpeg(direct_url, head_only=head_only):
+                if FFMPEG_BIN and self._stream_hls_via_ffmpeg(direct_url, head_only=head_only, start_sec=start_sec):
                     return
                 self.send_json({"error": reason or "HLS_ONLY", "hls_url": direct_url}, status=422)
                 return
@@ -1204,6 +1229,8 @@ class Handler(BaseHTTPRequestHandler):
                 "version": VERSION,
                 "ffmpeg": bool(FFMPEG_BIN),
                 "ffmpeg_path": FFMPEG_BIN or "",
+                "has_libmp3lame": _ffmpeg_has_mp3(FFMPEG_BIN),
+                "last_ffmpeg_error": LAST_FFMPEG_ERROR,
                 "yt_dlp": yt_dlp is not None,
                 "client_id_cached": bool(CLIENT_ID_STATE["value"]),
             }
@@ -1216,6 +1243,21 @@ class Handler(BaseHTTPRequestHandler):
                             head_bytes = r.read(16)
                         info["first_bytes_hex"] = head_bytes.hex()
                         info["is_mp3_magic"] = head_bytes.startswith(b"ID3") or (len(head_bytes) >= 2 and head_bytes[0] == 0xFF and (head_bytes[1] & 0xE0) == 0xE0)
+                    elif FFMPEG_BIN:
+                        p = subprocess.run([
+                            FFMPEG_BIN, "-hide_banner", "-loglevel", "error",
+                            "-user_agent", BROWSER_UA,
+                            "-headers", "Origin: https://soundcloud.com\r\nReferer: https://soundcloud.com/\r\n",
+                            "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
+                            "-allowed_extensions", "ALL",
+                            "-i", su, "-t", "1", "-vn", "-ar", "44100", "-ac", "2",
+                            "-c:a", "libmp3lame", "-b:a", "128k", "-write_xing", "0", "-f", "mp3", "pipe:1"
+                        ], capture_output=True, timeout=12)
+                        info["ffmpeg_probe_ok"] = (p.returncode == 0 and len(p.stdout) > 100)
+                        info["ffmpeg_probe_bytes"] = len(p.stdout)
+                        info["ffmpeg_probe_first_hex"] = p.stdout[:8].hex()
+                        if p.stderr:
+                            info["ffmpeg_probe_stderr"] = p.stderr.decode("utf-8", errors="ignore")[:400]
                 except Exception as e:
                     info["error"] = str(e)
             self.send_json(info)
