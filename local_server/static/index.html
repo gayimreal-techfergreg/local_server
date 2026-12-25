@@ -1545,13 +1545,20 @@ async function playTrack(item) {
 }
 
 function playNext() {
-  if (!queue.length) return;
   if (repeatMode === 2) {
-    if (isGMod()) {
-      playTrack(queue[queueIndex]);
+    const target = (queueIndex >= 0 && queue[queueIndex]) ? queue[queueIndex] : currentTrack;
+    if (!target) return;
+    if (isGMod() || seekBase > 0 || window._hlsInst) {
+      playTrack(target);
     } else {
       audio.currentTime = 0;
       audio.play().catch(() => {});
+    }
+    return;
+  }
+  if (!queue.length) {
+    if (repeatMode === 1 && currentTrack) {
+      playTrack(currentTrack);
     }
     return;
   }
