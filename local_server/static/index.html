@@ -818,8 +818,8 @@ input[type="range"]::-webkit-slider-thumb {
   <div class="now-box">
     <img id="nowArt" class="now-art" alt="">
     <div class="now-meta">
-      <div id="nowTitle" class="now-title" data-i18n="nothingPlaying">Ничего не играет</div>
-      <div id="nowArtist" class="now-artist" data-i18n="pickTrack">Выбери трек</div>
+      <div id="nowTitle" class="now-title">Nothing playing</div>
+      <div id="nowArtist" class="now-artist">Pick a track</div>
     </div>
   </div>
   <div class="transport-btns">
@@ -1146,7 +1146,10 @@ function applyLanguage(lang) {
     modeBadge.textContent = t("modeBrowser");
   }
 
-  if (!currentTrack) {
+  if (currentTrack) {
+    nowTitle.textContent = currentTrack.title || "SoundCloud";
+    nowArtist.textContent = currentTrack.artist || "SoundCloud";
+  } else if (playbackState === "stopped") {
     nowTitle.textContent = t("nothingPlaying");
     nowArtist.textContent = t("pickTrack");
   }
