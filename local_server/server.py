@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-HL2 SoundCloud Studio Server (v7.0)
-- Fast in-process yt_dlp + bounded TTL stream cache
-- /api/search?q=<query|url>&limit=<n>
-- /api/resolve?url=<track> -> returns best direct CDN audio URL
-- /api/stream?url=<track>  -> safe proxy with Range/HEAD support & 403/404 retry
-- /api/library             -> thread-safe atomic library.json persistence
+HL2 SoundCloud Studio Server (v7.1)
+- Direct SoundCloud api-v2 search & resolve with automatic client_id extraction + caching
+- HTML hydration fallback when client_id is rotated/unavailable
+- yt-dlp fallback for search & stream resolution
+- Safe /api/stream proxy with SSRF allowlist, Range/HEAD support & 403/404 retry
+- Thread-safe atomic library.json persistence
 """
 
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -23,7 +24,7 @@ try:
 except ImportError:
     yt_dlp = None
 
-VERSION = "7.0"
+VERSION = "7.1"
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8787"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -32,18 +33,39 @@ LIBRARY_FILE = os.path.join(BASE_DIR, "library.json")
 
 CACHE_TTL = 25 * 60
 CACHE_MAX_ITEMS = 400
-MAX_LIBRARY_BYTES = 2 * 1024 * 1024  # 2 MB
-MAX_AUDIO_STREAM_BYTES = 100 * 1024 * 1024  # safety guard for huge non-audio files
+CLIENT_ID_TTL = 6 * 60 * 60
+MAX_LIBRARY_BYTES = 2 * 1024 * 1024
+MAX_AUDIO_STREAM_BYTES = 100 * 1024 * 1024
 
 STREAM_CACHE = {}
 CACHE_LOCK = threading.Lock()
 LIBRARY_LOCK = threading.Lock()
+
+CLIENT_ID_STATE = {
+    "value": os.environ.get("SOUNDCLOUD_CLIENT_ID", "").strip() or None,
+    "ts": time.time() if os.environ.get("SOUNDCLOUD_CLIENT_ID", "").strip() else 0.0,
+    "env_override": bool(os.environ.get("SOUNDCLOUD_CLIENT_ID", "").strip()),
+}
+CLIENT_ID_LOCK = threading.Lock()
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
 
 ALLOWED_PROXY_SUFFIXES = (
     "soundcloud.com",
     "sndcdn.com",
     "soundcloud.cloud",
 )
+
+SC_ASSET_RE = re.compile(r'https://a-v2\.sndcdn\.com/assets/[a-zA-Z0-9\-_./]+\.js')
+SC_CID_PATTERNS = (
+    re.compile(r'client_id\s*[:=]\s*["\']([a-zA-Z0-9]{20,40})["\']'),
+    re.compile(r'client_id=([a-zA-Z0-9]{20,40})'),
+)
+SC_HYDRATION_RE = re.compile(r'window\.__sc_hydration\s*=\s*(\[.*?\]);\s*</script>', re.DOTALL)
 
 
 def is_allowed_host(url, allowed_suffixes=ALLOWED_PROXY_SUFFIXES):
@@ -72,12 +94,29 @@ def normalize_track_url(raw_url):
             return raw_url
         host = (parsed.hostname or "").lower()
         path = parsed.path.rstrip("/") or "/"
-        # Drop tracking query params / fragments on standard SoundCloud track pages
         if host in ("soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"):
-            return urllib.parse.urlunparse((parsed.scheme, host.replace("www.", "").replace("m.", ""), path, "", "", ""))
+            return urllib.parse.urlunparse((parsed.scheme, "soundcloud.com", path, "", "", ""))
         return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", parsed.query, ""))
     except Exception:
         return raw_url
+
+
+def http_get_text(url, timeout=15, headers=None):
+    hdrs = {
+        "User-Agent": BROWSER_UA,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="ignore")
+
+
+def http_get_json(url, timeout=15, headers=None):
+    text = http_get_text(url, timeout=timeout, headers=headers)
+    return json.loads(text)
 
 
 def _prune_cache_locked(now):
@@ -124,6 +163,284 @@ def cache_delete(track_url):
         STREAM_CACHE.pop(key, None)
 
 
+# --- Dynamic SoundCloud client_id extraction ---
+
+def invalidate_client_id(bad_cid=None):
+    with CLIENT_ID_LOCK:
+        if CLIENT_ID_STATE["env_override"]:
+            return
+        if bad_cid is None or CLIENT_ID_STATE["value"] == bad_cid:
+            CLIENT_ID_STATE["value"] = None
+            CLIENT_ID_STATE["ts"] = 0.0
+
+
+def _test_client_id(cid):
+    if not cid or len(cid) < 20:
+        return False
+    test_url = (
+        "https://api-v2.soundcloud.com/search/tracks"
+        f"?q=test&limit=1&client_id={urllib.parse.quote(cid)}"
+    )
+    try:
+        data = http_get_json(test_url, timeout=8, headers={"Origin": "https://soundcloud.com", "Referer": "https://soundcloud.com/"})
+        return isinstance(data, dict) and "collection" in data
+    except Exception:
+        return False
+
+
+def get_soundcloud_client_id(force_refresh=False):
+    now = time.time()
+    with CLIENT_ID_LOCK:
+        if CLIENT_ID_STATE["env_override"] and CLIENT_ID_STATE["value"]:
+            return CLIENT_ID_STATE["value"]
+        if (
+            not force_refresh
+            and CLIENT_ID_STATE["value"]
+            and (now - CLIENT_ID_STATE["ts"]) < CLIENT_ID_TTL
+        ):
+            return CLIENT_ID_STATE["value"]
+
+    pages = (
+        "https://soundcloud.com/discover",
+        "https://soundcloud.com/",
+        "https://soundcloud.com/search?q=music",
+    )
+    seen_scripts = set()
+    script_urls = []
+
+    for page in pages:
+        try:
+            html = http_get_text(page, timeout=12, headers={"Accept": "text/html,application/xhtml+xml"})
+        except Exception as e:
+            print(f"[client_id] fetch {page} failed: {e}", flush=True)
+            continue
+
+        # Sometimes client_id appears directly in page HTML
+        for pat in SC_CID_PATTERNS:
+            for cid in pat.findall(html):
+                if _test_client_id(cid):
+                    with CLIENT_ID_LOCK:
+                        CLIENT_ID_STATE["value"] = cid
+                        CLIENT_ID_STATE["ts"] = time.time()
+                    print(f"[client_id] extracted from HTML ({page})", flush=True)
+                    return cid
+
+        for su in SC_ASSET_RE.findall(html):
+            if su not in seen_scripts:
+                seen_scripts.add(su)
+                script_urls.append(su)
+        if script_urls:
+            break
+
+    # SoundCloud puts app bundles at the end of the asset list
+    candidates = []
+    for su in list(reversed(script_urls))[:12]:
+        try:
+            js = http_get_text(su, timeout=12)
+        except Exception:
+            continue
+        for pat in SC_CID_PATTERNS:
+            for cid in pat.findall(js):
+                if cid not in candidates:
+                    candidates.append(cid)
+        for cid in list(candidates):
+            if _test_client_id(cid):
+                with CLIENT_ID_LOCK:
+                    CLIENT_ID_STATE["value"] = cid
+                    CLIENT_ID_STATE["ts"] = time.time()
+                print(f"[client_id] extracted from JS bundle {os.path.basename(su)}", flush=True)
+                return cid
+
+    print("[client_id] WARNING: could not extract valid SoundCloud client_id", flush=True)
+    return None
+
+
+def _sc_api_v2_get(path, params=None, retry_cid=True):
+    cid = get_soundcloud_client_id(force_refresh=False)
+    if not cid:
+        raise RuntimeError("Не удалось получить client_id от SoundCloud")
+
+    q = dict(params or {})
+    q["client_id"] = cid
+    url = f"https://api-v2.soundcloud.com{path}?{urllib.parse.urlencode(q)}"
+    headers = {
+        "Origin": "https://soundcloud.com",
+        "Referer": "https://soundcloud.com/",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+    }
+    try:
+        return http_get_json(url, timeout=15, headers=headers), cid
+    except urllib.error.HTTPError as he:
+        if he.code in (401, 403) and retry_cid:
+            invalidate_client_id(cid)
+            new_cid = get_soundcloud_client_id(force_refresh=True)
+            if not new_cid or new_cid == cid:
+                raise
+            q["client_id"] = new_cid
+            url = f"https://api-v2.soundcloud.com{path}?{urllib.parse.urlencode(q)}"
+            return http_get_json(url, timeout=15, headers=headers), new_cid
+        raise
+
+
+def _pick_thumbnail_from_sc(obj):
+    art = obj.get("artwork_url") or ""
+    if not art and isinstance(obj.get("user"), dict):
+        art = obj["user"].get("avatar_url") or ""
+    if art and "-large." in art:
+        art = art.replace("-large.", "-t300x300.")
+    if art and "-original." in art:
+        art = art.replace("-original.", "-t300x300.")
+    return art
+
+
+def _sc_track_obj_to_track(obj):
+    if not isinstance(obj, dict):
+        return None
+    permalink = obj.get("permalink_url") or ""
+    url = normalize_track_url(permalink)
+    if not url:
+        return None
+    user = obj.get("user") if isinstance(obj.get("user"), dict) else {}
+    dur_ms = obj.get("duration") or obj.get("full_duration") or 0
+    try:
+        dur_sec = float(dur_ms) / 1000.0
+    except Exception:
+        dur_sec = 0.0
+    return {
+        "id": str(obj.get("id") or url),
+        "title": obj.get("title") or "Unknown Track",
+        "artist": user.get("username") or "SoundCloud",
+        "duration": dur_sec,
+        "thumbnail": _pick_thumbnail_from_sc(obj),
+        "url": url,
+        "direct_url": "",
+    }
+
+
+def _resolve_transcodings(track_obj, cid):
+    media = track_obj.get("media") if isinstance(track_obj, dict) else None
+    transcodings = (media or {}).get("transcodings") or []
+    prog_candidates = []
+    hls_candidates = []
+
+    for tr in transcodings:
+        if not isinstance(tr, dict):
+            continue
+        tr_url = tr.get("url") or ""
+        if not tr_url:
+            continue
+        fmt = tr.get("format") or {}
+        proto = (fmt.get("protocol") or "").lower()
+        mime = (fmt.get("mime_type") or "").lower()
+        is_snipped = bool(tr.get("snipped")) or ("/preview/" in tr_url)
+        is_mp3 = "mpeg" in mime or "mp3" in tr_url.lower()
+        score = (0 if is_snipped else 1, 1 if is_mp3 else 0)
+
+        if proto == "progressive":
+            ctype = "audio/mpeg" if is_mp3 else ("audio/ogg" if "ogg" in mime else "audio/mp4")
+            prog_candidates.append((score, tr_url, ctype, False))
+        elif "hls" in proto:
+            hls_candidates.append((score, tr_url, "application/vnd.apple.mpegurl", True))
+
+    headers = {"Origin": "https://soundcloud.com", "Referer": "https://soundcloud.com/"}
+    for pool in (prog_candidates, hls_candidates):
+        pool.sort(key=lambda x: x[0], reverse=True)
+        for _, tr_url, ctype, is_hls in pool:
+            sep = "&" if "?" in tr_url else "?"
+            full_tr = f"{tr_url}{sep}client_id={urllib.parse.quote(cid)}"
+            if track_obj.get("track_authorization"):
+                full_tr += f"&track_authorization={urllib.parse.quote(str(track_obj['track_authorization']))}"
+            try:
+                data = http_get_json(full_tr, timeout=12, headers=headers)
+                stream_url = (data or {}).get("url") or ""
+                if stream_url:
+                    return (stream_url, ctype, is_hls)
+            except urllib.error.HTTPError as he:
+                if he.code in (401, 403):
+                    invalidate_client_id(cid)
+                continue
+            except Exception:
+                continue
+    return (None, None, False)
+
+
+def search_via_api_v2(query, limit=25):
+    safe_limit = max(5, min(int(limit), 40))
+    is_url = query.startswith("http://") or query.startswith("https://")
+
+    if is_url:
+        data, cid = _sc_api_v2_get("/resolve", {"url": query})
+        if not isinstance(data, dict):
+            return []
+        kind = data.get("kind")
+        if kind == "playlist" and isinstance(data.get("tracks"), list):
+            raw_tracks = data["tracks"][:safe_limit]
+        elif kind == "track":
+            raw_tracks = [data]
+        else:
+            raw_tracks = []
+        results = []
+        seen = set()
+        for item in raw_tracks:
+            tr = _sc_track_obj_to_track(item)
+            if not tr or tr["url"] in seen:
+                continue
+            seen.add(tr["url"])
+            results.append(tr)
+        return results
+
+    data, _ = _sc_api_v2_get("/search/tracks", {"q": query, "limit": safe_limit, "offset": 0})
+    collection = (data or {}).get("collection") or []
+    results = []
+    seen = set()
+    for item in collection:
+        if item.get("kind") and item.get("kind") != "track":
+            continue
+        tr = _sc_track_obj_to_track(item)
+        if not tr or tr["url"] in seen:
+            continue
+        seen.add(tr["url"])
+        results.append(tr)
+    return results
+
+
+def search_via_hydration(query, limit=25):
+    """Fallback when api-v2 client_id cannot be extracted: reads SoundCloud SSR JSON."""
+    safe_limit = max(5, min(int(limit), 40))
+    url = f"https://soundcloud.com/search/sounds?q={urllib.parse.quote(query)}"
+    html = http_get_text(url, timeout=15, headers={"Accept": "text/html,application/xhtml+xml"})
+    m = SC_HYDRATION_RE.search(html)
+    if not m:
+        return []
+    blocks = json.loads(m.group(1))
+    results = []
+    seen = set()
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        data = block.get("data")
+        items = []
+        if block.get("hydratable") == "sound" and isinstance(data, dict):
+            items = [data]
+        elif isinstance(data, dict) and isinstance(data.get("collection"), list):
+            items = data["collection"]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("kind") and item.get("kind") != "track":
+                continue
+            tr = _sc_track_obj_to_track(item)
+            if not tr or tr["url"] in seen:
+                continue
+            seen.add(tr["url"])
+            results.append(tr)
+            if len(results) >= safe_limit:
+                return results
+    return results
+
+
+# --- Library persistence ---
+
 def default_library():
     return {
         "favorites": [],
@@ -146,7 +463,7 @@ def sanitize_track(item):
         "duration": float(item.get("duration") or 0) if isinstance(item.get("duration"), (int, float)) else 0,
         "thumbnail": str(item.get("thumbnail") or "")[:500],
         "url": url[:500],
-        "direct_url": "",  # never persist expiring signed CDN URLs in library.json
+        "direct_url": "",
     }
 
 
@@ -205,6 +522,8 @@ def save_library(data):
                 pass
             raise
 
+
+# --- yt-dlp helpers (fallback) ---
 
 def pick_thumbnail(item):
     thumb = item.get("thumbnail") or ""
@@ -286,14 +605,10 @@ def item_to_track(item):
     }
 
 
-def search_soundcloud(query, limit=25):
+def search_via_ytdlp(query, limit=25):
     if yt_dlp is None:
         raise RuntimeError("yt_dlp is not installed on server")
-    query = query.strip()
     is_url = query.startswith("http://") or query.startswith("https://")
-    if is_url and not is_allowed_host(query):
-        raise ValueError("Разрешены только ссылки SoundCloud")
-
     safe_limit = max(5, min(int(limit), 40))
     target = query if is_url else f"scsearch{safe_limit}:{query}"
 
@@ -301,7 +616,7 @@ def search_soundcloud(query, limit=25):
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
-        "ignoreerrors": True,
+        "ignoreerrors": False,
         "noplaylist": not is_url,
         "socket_timeout": 15,
     }
@@ -322,6 +637,47 @@ def search_soundcloud(query, limit=25):
     return results
 
 
+def search_soundcloud(query, limit=25):
+    query = query.strip()
+    is_url = query.startswith("http://") or query.startswith("https://")
+    if is_url and not is_allowed_host(query):
+        raise ValueError("Разрешены только ссылки SoundCloud")
+
+    errors = []
+
+    # 1. Primary: fast SoundCloud api-v2 with auto-extracted client_id
+    try:
+        results = search_via_api_v2(query, limit=limit)
+        if results:
+            return results
+    except Exception as e:
+        errors.append(f"api-v2: {e}")
+        print(f"[search] api-v2 failed: {e}", flush=True)
+
+    # 2. Fallback 1: SoundCloud SSR hydration JSON (only for text queries)
+    if not is_url:
+        try:
+            results = search_via_hydration(query, limit=limit)
+            if results:
+                return results
+        except Exception as e:
+            errors.append(f"hydration: {e}")
+            print(f"[search] hydration failed: {e}", flush=True)
+
+    # 3. Fallback 2: yt-dlp
+    try:
+        results = search_via_ytdlp(query, limit=limit)
+        if results:
+            return results
+    except Exception as e:
+        errors.append(f"yt-dlp: {e}")
+        print(f"[search] yt-dlp failed: {e}", flush=True)
+
+    if errors:
+        raise RuntimeError("Не удалось выполнить поиск (" + "; ".join(errors[:2]) + ")")
+    return []
+
+
 def resolve_audio_stream(track_url, force_refresh=False):
     norm_url = normalize_track_url(track_url)
     if not norm_url or not is_allowed_host(norm_url):
@@ -332,27 +688,42 @@ def resolve_audio_stream(track_url, force_refresh=False):
         if cached:
             return cached
 
-    if yt_dlp is None:
-        raise RuntimeError("yt_dlp is not installed on server")
+    errors = []
 
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-        "socket_timeout": 15,
-    }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(norm_url, download=False)
-    if not info:
-        raise RuntimeError("Could not extract track info")
+    # 1. Primary: api-v2 resolve + transcodings
+    try:
+        track_obj, cid = _sc_api_v2_get("/resolve", {"url": norm_url})
+        if isinstance(track_obj, dict):
+            stream_url, ctype, is_hls = _resolve_transcodings(track_obj, cid)
+            if stream_url:
+                cache_set(norm_url, stream_url, ctype, is_hls)
+                return (stream_url, ctype, is_hls)
+    except Exception as e:
+        errors.append(f"api-v2: {e}")
+        print(f"[resolve] api-v2 failed for {norm_url}: {e}", flush=True)
 
-    stream_url, ctype, is_hls = pick_best_audio(info)
-    if not stream_url:
-        raise RuntimeError("No audio stream found for this track")
+    # 2. Fallback: yt-dlp
+    if yt_dlp is not None:
+        try:
+            opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                "noplaylist": True,
+                "socket_timeout": 15,
+            }
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(norm_url, download=False)
+            if info:
+                stream_url, ctype, is_hls = pick_best_audio(info)
+                if stream_url:
+                    cache_set(norm_url, stream_url, ctype, is_hls)
+                    return (stream_url, ctype, is_hls)
+        except Exception as e:
+            errors.append(f"yt-dlp: {e}")
+            print(f"[resolve] yt-dlp failed for {norm_url}: {e}", flush=True)
 
-    cache_set(norm_url, stream_url, ctype, is_hls)
-    return (stream_url, ctype, is_hls)
+    raise RuntimeError("No audio stream found" + (f" ({'; '.join(errors[:2])})" if errors else ""))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -414,7 +785,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _open_upstream(self, direct_url, range_header=None, head_only=False):
         req_headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "User-Agent": BROWSER_UA,
             "Accept": "*/*",
         }
         if range_header:
@@ -445,7 +816,6 @@ class Handler(BaseHTTPRequestHandler):
                 resp = self._open_upstream(direct_url, range_header=range_header, head_only=head_only)
             except urllib.error.HTTPError as http_err:
                 if http_err.code in (401, 403, 404, 410):
-                    # Cached CDN URL likely expired; invalidate and retry once
                     cache_delete(track_url)
                     direct_url, fallback_ctype, is_hls = resolve_audio_stream(track_url, force_refresh=True)
                     if is_hls:
@@ -529,11 +899,14 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/health":
             with CACHE_LOCK:
                 cached_count = len(STREAM_CACHE)
+            with CLIENT_ID_LOCK:
+                cid_cached = bool(CLIENT_ID_STATE["value"])
             self.send_json({
                 "ok": True,
                 "service": "hl2_sc_studio",
                 "version": VERSION,
                 "yt_dlp": yt_dlp is not None,
+                "client_id_cached": cid_cached,
                 "cached": cached_count,
             })
             return
@@ -558,7 +931,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(ve), "results": []}, status=400)
             except Exception as e:
                 print(f"[search] ERROR: {e}", flush=True)
-                self.send_json({"error": str(e), "results": []}, status=500)
+                self.send_json({"error": str(e), "results": []}, status=502)
             return
 
         if parsed.path == "/api/resolve":
@@ -573,7 +946,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": str(ve)}, status=400)
             except Exception as e:
                 print(f"[resolve] ERROR for {track_url}: {e}", flush=True)
-                self.send_json({"ok": False, "error": str(e)}, status=500)
+                self.send_json({"ok": False, "error": str(e)}, status=502)
             return
 
         if parsed.path == "/api/stream":
