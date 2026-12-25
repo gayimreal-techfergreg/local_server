@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """
-HL2 SoundCloud Studio Server (v7.1)
+HL2 SoundCloud Studio Server (v7.2)
 - Direct SoundCloud api-v2 search & resolve with automatic client_id extraction + caching
-- HTML hydration fallback when client_id is rotated/unavailable
-- yt-dlp fallback for search & stream resolution
-- Safe /api/stream proxy with SSRF allowlist, Range/HEAD support & 403/404 retry
-- Thread-safe atomic library.json persistence
+- HTML hydration & yt-dlp fallbacks
+- Plays BOTH progressive MP3 AND HLS-only tracks in GMod BASS & browsers:
+  * Progressive MP3/HTTP audio -> direct Range-capable proxy
+  * HLS-MP3 playlists -> seamless pure-Python MP3 segment stitching (no ffmpeg needed!)
+  * HLS-AAC/Opus playlists -> ffmpeg transcode to MP3 when ffmpeg is available, or hls_url for hls.js
+- Thread-safe atomic library.json persistence + SSRF host allowlist
 """
 
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -24,18 +28,20 @@ try:
 except ImportError:
     yt_dlp = None
 
-VERSION = "7.1"
+VERSION = "7.2"
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8787"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_HTML = os.path.join(BASE_DIR, "static", "index.html")
 LIBRARY_FILE = os.path.join(BASE_DIR, "library.json")
+FFMPEG_BIN = shutil.which("ffmpeg")
 
 CACHE_TTL = 25 * 60
 CACHE_MAX_ITEMS = 400
 CLIENT_ID_TTL = 6 * 60 * 60
 MAX_LIBRARY_BYTES = 2 * 1024 * 1024
 MAX_AUDIO_STREAM_BYTES = 100 * 1024 * 1024
+MAX_HLS_SEGMENTS = 600
 
 STREAM_CACHE = {}
 CACHE_LOCK = threading.Lock()
@@ -215,7 +221,6 @@ def get_soundcloud_client_id(force_refresh=False):
             print(f"[client_id] fetch {page} failed: {e}", flush=True)
             continue
 
-        # Sometimes client_id appears directly in page HTML
         for pat in SC_CID_PATTERNS:
             for cid in pat.findall(html):
                 if _test_client_id(cid):
@@ -232,7 +237,6 @@ def get_soundcloud_client_id(force_refresh=False):
         if script_urls:
             break
 
-    # SoundCloud puts app bundles at the end of the asset list
     candidates = []
     for su in list(reversed(script_urls))[:12]:
         try:
@@ -333,14 +337,20 @@ def _resolve_transcodings(track_obj, cid):
         proto = (fmt.get("protocol") or "").lower()
         mime = (fmt.get("mime_type") or "").lower()
         is_snipped = bool(tr.get("snipped")) or ("/preview/" in tr_url)
-        is_mp3 = "mpeg" in mime or "mp3" in tr_url.lower()
-        score = (0 if is_snipped else 1, 1 if is_mp3 else 0)
+        is_mp3 = ("mpeg" in mime) or ("mp3" in tr_url.lower())
+        is_aac = ("mp4" in mime) or ("aac" in mime)
+        is_opus = ("ogg" in mime) or ("opus" in mime)
+
+        # Prefer full track > preview, and MP3 > AAC > Opus for max BASS/browser compatibility
+        codec_score = 3 if is_mp3 else (2 if is_aac else (1 if is_opus else 0))
+        score = (0 if is_snipped else 1, codec_score)
 
         if proto == "progressive":
-            ctype = "audio/mpeg" if is_mp3 else ("audio/ogg" if "ogg" in mime else "audio/mp4")
+            ctype = "audio/mpeg" if is_mp3 else ("audio/ogg" if is_opus else "audio/mp4")
             prog_candidates.append((score, tr_url, ctype, False))
         elif "hls" in proto:
-            hls_candidates.append((score, tr_url, "application/vnd.apple.mpegurl", True))
+            ctype = "audio/mpeg" if is_mp3 else ("audio/mp4" if is_aac else "audio/ogg")
+            hls_candidates.append((score, tr_url, ctype, True))
 
     headers = {"Origin": "https://soundcloud.com", "Referer": "https://soundcloud.com/"}
     for pool in (prog_candidates, hls_candidates):
@@ -364,12 +374,45 @@ def _resolve_transcodings(track_obj, cid):
     return (None, None, False)
 
 
+def parse_m3u8_segments(playlist_text, base_url):
+    """Returns (init_url, [segment_urls], is_encrypted, is_mp3_like)."""
+    init_url = None
+    segments = []
+    is_encrypted = False
+
+    for raw_line in playlist_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-KEY"):
+            if "METHOD=NONE" not in line.upper():
+                is_encrypted = True
+            continue
+        if line.startswith("#EXT-X-MAP:"):
+            m = re.search(r'URI="([^"]+)"', line)
+            if m:
+                init_url = urllib.parse.urljoin(base_url, m.group(1))
+            continue
+        if line.startswith("#"):
+            continue
+        seg_url = urllib.parse.urljoin(base_url, line)
+        segments.append(seg_url)
+        if len(segments) >= MAX_HLS_SEGMENTS:
+            break
+
+    is_mp3_like = bool(segments) and all(
+        (".mp3" in u.lower().split("?", 1)[0]) or (".mpeg" in u.lower().split("?", 1)[0])
+        for u in segments[:5]
+    )
+    return init_url, segments, is_encrypted, is_mp3_like
+
+
 def search_via_api_v2(query, limit=25):
     safe_limit = max(5, min(int(limit), 40))
     is_url = query.startswith("http://") or query.startswith("https://")
 
     if is_url:
-        data, cid = _sc_api_v2_get("/resolve", {"url": query})
+        data, _ = _sc_api_v2_get("/resolve", {"url": query})
         if not isinstance(data, dict):
             return []
         kind = data.get("kind")
@@ -379,8 +422,7 @@ def search_via_api_v2(query, limit=25):
             raw_tracks = [data]
         else:
             raw_tracks = []
-        results = []
-        seen = set()
+        results, seen = [], set()
         for item in raw_tracks:
             tr = _sc_track_obj_to_track(item)
             if not tr or tr["url"] in seen:
@@ -391,8 +433,7 @@ def search_via_api_v2(query, limit=25):
 
     data, _ = _sc_api_v2_get("/search/tracks", {"q": query, "limit": safe_limit, "offset": 0})
     collection = (data or {}).get("collection") or []
-    results = []
-    seen = set()
+    results, seen = [], set()
     for item in collection:
         if item.get("kind") and item.get("kind") != "track":
             continue
@@ -405,7 +446,6 @@ def search_via_api_v2(query, limit=25):
 
 
 def search_via_hydration(query, limit=25):
-    """Fallback when api-v2 client_id cannot be extracted: reads SoundCloud SSR JSON."""
     safe_limit = max(5, min(int(limit), 40))
     url = f"https://soundcloud.com/search/sounds?q={urllib.parse.quote(query)}"
     html = http_get_text(url, timeout=15, headers={"Accept": "text/html,application/xhtml+xml"})
@@ -413,8 +453,7 @@ def search_via_hydration(query, limit=25):
     if not m:
         return []
     blocks = json.loads(m.group(1))
-    results = []
-    seen = set()
+    results, seen = [], set()
     for block in blocks:
         if not isinstance(block, dict):
             continue
@@ -558,21 +597,18 @@ def pick_best_audio(info):
         is_preview = ("preview" in fid) or ("/preview/" in url_l)
         is_hls = ("m3u8" in proto) or (".m3u8" in url_l) or ("hls" in fid)
         bitrate = float(f.get("abr") or f.get("tbr") or 0)
-        score = (0 if is_preview else 1, bitrate)
+        is_mp3 = (ext == "mp3") or ("mp3" in fid)
+        score = (0 if is_preview else 1, 1 if is_mp3 else 0, bitrate)
 
         if not is_hls and proto in ("http", "https"):
-            if ext == "mp3" or "http_mp3" in fid:
+            if is_mp3:
                 mp3_candidates.append((score, url, "audio/mpeg", False))
             elif f.get("acodec") not in (None, "none"):
-                if ext in ("ogg", "opus"):
-                    ctype = "audio/ogg"
-                elif ext in ("m4a", "mp4"):
-                    ctype = "audio/mp4"
-                else:
-                    ctype = "audio/mpeg"
+                ctype = "audio/ogg" if ext in ("ogg", "opus") else ("audio/mp4" if ext in ("m4a", "mp4") else "audio/mpeg")
                 prog_candidates.append((score, url, ctype, False))
         elif is_hls and f.get("acodec") not in (None, "none"):
-            hls_candidates.append((score, url, "application/vnd.apple.mpegurl", True))
+            ctype = "audio/mpeg" if is_mp3 else ("audio/mp4" if ext in ("m4a", "mp4") else "audio/ogg")
+            hls_candidates.append((score, url, ctype, True))
 
     for pool in (mp3_candidates, prog_candidates, hls_candidates):
         if pool:
@@ -645,7 +681,6 @@ def search_soundcloud(query, limit=25):
 
     errors = []
 
-    # 1. Primary: fast SoundCloud api-v2 with auto-extracted client_id
     try:
         results = search_via_api_v2(query, limit=limit)
         if results:
@@ -654,7 +689,6 @@ def search_soundcloud(query, limit=25):
         errors.append(f"api-v2: {e}")
         print(f"[search] api-v2 failed: {e}", flush=True)
 
-    # 2. Fallback 1: SoundCloud SSR hydration JSON (only for text queries)
     if not is_url:
         try:
             results = search_via_hydration(query, limit=limit)
@@ -664,7 +698,6 @@ def search_soundcloud(query, limit=25):
             errors.append(f"hydration: {e}")
             print(f"[search] hydration failed: {e}", flush=True)
 
-    # 3. Fallback 2: yt-dlp
     try:
         results = search_via_ytdlp(query, limit=limit)
         if results:
@@ -690,7 +723,6 @@ def resolve_audio_stream(track_url, force_refresh=False):
 
     errors = []
 
-    # 1. Primary: api-v2 resolve + transcodings
     try:
         track_obj, cid = _sc_api_v2_get("/resolve", {"url": norm_url})
         if isinstance(track_obj, dict):
@@ -702,7 +734,6 @@ def resolve_audio_stream(track_url, force_refresh=False):
         errors.append(f"api-v2: {e}")
         print(f"[resolve] api-v2 failed for {norm_url}: {e}", flush=True)
 
-    # 2. Fallback: yt-dlp
     if yt_dlp is not None:
         try:
             opts = {
@@ -797,6 +828,117 @@ class Handler(BaseHTTPRequestHandler):
         )
         return urllib.request.urlopen(req, timeout=20)
 
+    def _stream_hls_via_ffmpeg(self, hls_url, head_only=False):
+        if head_only:
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Accept-Ranges", "none")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return True
+
+        cmd = [
+            FFMPEG_BIN,
+            "-loglevel", "error",
+            "-user_agent", BROWSER_UA,
+            "-i", hls_url,
+            "-vn",
+            "-c:a", "libmp3lame",
+            "-b:a", "192k",
+            "-f", "mp3",
+            "pipe:1",
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            first = proc.stdout.read(8192)
+            if not first:
+                err = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                print(f"[hls-ffmpeg] failed: {err}", flush=True)
+                return False
+
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Accept-Ranges", "none")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            if not self._safe_write(first):
+                return True
+
+            bytes_sent = len(first)
+            while True:
+                chunk = proc.stdout.read(32768)
+                if not chunk:
+                    break
+                bytes_sent += len(chunk)
+                if bytes_sent > MAX_AUDIO_STREAM_BYTES:
+                    break
+                if not self._safe_write(chunk):
+                    break
+            return True
+        finally:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+    def _stream_hls_mp3_segments(self, hls_url, fallback_ctype, head_only=False):
+        """Pure-Python HLS segment stitcher for SoundCloud non-encrypted MP3/AAC HLS."""
+        playlist_text = http_get_text(hls_url, timeout=15)
+        init_url, segments, is_encrypted, is_mp3_like = parse_m3u8_segments(playlist_text, hls_url)
+
+        if is_encrypted:
+            return False, "HLS_ENCRYPTED"
+        if not segments:
+            return False, "HLS_EMPTY"
+
+        # If fMP4 (init_url present) and not plain MP3 segments, only stitch if it's browser-playable MP4
+        ctype = "audio/mpeg" if is_mp3_like else (fallback_ctype or "audio/mp4")
+        if init_url and FFMPEG_BIN:
+            # Prefer ffmpeg for fMP4 -> MP3 so GMod BASS plays it seamlessly
+            if self._stream_hls_via_ffmpeg(hls_url, head_only=head_only):
+                return True, ""
+
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "none")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        if head_only:
+            return True, ""
+
+        urls_to_stream = ([init_url] if init_url else []) + segments
+        bytes_sent = 0
+        for seg_url in urls_to_stream:
+            if not is_allowed_host(seg_url):
+                break
+            try:
+                with self._open_upstream(seg_url, range_header=None, head_only=False) as sresp:
+                    while True:
+                        chunk = sresp.read(32768)
+                        if not chunk:
+                            break
+                        bytes_sent += len(chunk)
+                        if bytes_sent > MAX_AUDIO_STREAM_BYTES:
+                            return True, ""
+                        if not self._safe_write(chunk):
+                            return True, ""
+            except Exception as e:
+                print(f"[hls-stitch] segment error: {e}", flush=True)
+                break
+        return True, ""
+
     def _handle_stream(self, parsed, head_only=False):
         qs = urllib.parse.parse_qs(parsed.query)
         track_url = (qs.get("url", [""])[0] or "").strip()
@@ -808,8 +950,29 @@ class Handler(BaseHTTPRequestHandler):
         headers_sent = False
         try:
             direct_url, fallback_ctype, is_hls = resolve_audio_stream(track_url, force_refresh=False)
+
             if is_hls:
-                self.send_json({"error": "HLS_ONLY", "hls_url": direct_url}, status=422)
+                # 1. Try pure-Python stitching for plain MP3 HLS (or ffmpeg when installed for AAC/fMP4)
+                if FFMPEG_BIN and ("mp4" in (fallback_ctype or "") or "ogg" in (fallback_ctype or "")):
+                    if self._stream_hls_via_ffmpeg(direct_url, head_only=head_only):
+                        return
+                try:
+                    ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only)
+                    if ok:
+                        return
+                except urllib.error.HTTPError as he:
+                    if he.code in (401, 403, 404, 410):
+                        cache_delete(track_url)
+                        direct_url, fallback_ctype, is_hls = resolve_audio_stream(track_url, force_refresh=True)
+                        ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only)
+                        if ok:
+                            return
+                    else:
+                        reason = f"HTTP_{he.code}"
+
+                if FFMPEG_BIN and self._stream_hls_via_ffmpeg(direct_url, head_only=head_only):
+                    return
+                self.send_json({"error": reason or "HLS_ONLY", "hls_url": direct_url}, status=422)
                 return
 
             try:
@@ -819,7 +982,10 @@ class Handler(BaseHTTPRequestHandler):
                     cache_delete(track_url)
                     direct_url, fallback_ctype, is_hls = resolve_audio_stream(track_url, force_refresh=True)
                     if is_hls:
-                        self.send_json({"error": "HLS_ONLY", "hls_url": direct_url}, status=422)
+                        ok, reason = self._stream_hls_mp3_segments(direct_url, fallback_ctype, head_only=head_only)
+                        if ok:
+                            return
+                        self.send_json({"error": reason or "HLS_ONLY", "hls_url": direct_url}, status=422)
                         return
                     resp = self._open_upstream(direct_url, range_header=range_header, head_only=head_only)
                 else:
@@ -906,6 +1072,7 @@ class Handler(BaseHTTPRequestHandler):
                 "service": "hl2_sc_studio",
                 "version": VERSION,
                 "yt_dlp": yt_dlp is not None,
+                "ffmpeg": bool(FFMPEG_BIN),
                 "client_id_cached": cid_cached,
                 "cached": cached_count,
             })
@@ -941,7 +1108,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 stream_url, ctype, is_hls = resolve_audio_stream(track_url)
-                self.send_json({"ok": True, "stream_url": stream_url, "content_type": ctype, "is_hls": is_hls})
+                self.send_json({
+                    "ok": True,
+                    "stream_url": stream_url,
+                    "proxy_url": f"/api/stream?url={urllib.parse.quote(track_url, safe='')}",
+                    "content_type": ctype,
+                    "is_hls": is_hls,
+                })
             except ValueError as ve:
                 self.send_json({"ok": False, "error": str(ve)}, status=400)
             except Exception as e:
@@ -986,6 +1159,7 @@ def main():
     print("==============================================")
     print(f"  HL2 SoundCloud Studio Server (v{VERSION})")
     print(f"  Listening on http://{HOST}:{PORT}")
+    print(f"  ffmpeg available: {bool(FFMPEG_BIN)}")
     print("  Endpoints: /api/search, /api/resolve, /api/stream, /api/library")
     print("==============================================", flush=True)
     server = ThreadingHTTPServer((HOST, PORT), Handler)
