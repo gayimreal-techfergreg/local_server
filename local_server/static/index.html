@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -674,40 +674,70 @@ input[type="range"]::-webkit-slider-thumb {
 .play-btn { display: inline-flex; align-items: center; justify-content: center; }
 .play-btn i { font-size: 18px; line-height: 1; }
 .btn i { margin-right: 4px; font-size: 13px; vertical-align: -1px; }
+.lang-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 9px 3px 8px;
+  flex-shrink: 0;
+  margin-left: auto;
+  transition: border-color 0.15s ease;
+}
+.lang-switch:hover { border-color: var(--accent); }
+.lang-switch i { font-size: 14px; color: var(--dim); line-height: 1; }
+.lang-select {
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  cursor: pointer;
+  outline: none;
+  padding: 2px 2px 2px 0;
+}
+.lang-select option { background: #141418; color: #f2f2f7; }
 </style>
 </head>
 <body>
 
 <div class="topbar">
   <div class="brand"><span class="brand-dot"></span><span>SC Studio</span></div>
-  <span id="modeBadge" class="mode-badge">БРАУЗЕР</span>
+  <span id="modeBadge" class="mode-badge" data-i18n="modeBrowser">БРАУЗЕР</span>
   <div class="search-wrap">
-    <input id="searchInput" class="search-input" type="text" placeholder="Поиск треков или вставь ссылку SoundCloud...">
+    <input id="searchInput" class="search-input" type="text" placeholder="Поиск треков или вставь ссылку SoundCloud..." data-i18n-placeholder="searchPlaceholder">
     <select id="limitSelect" class="limit-select">
       <option value="15">15</option>
       <option value="25" selected>25</option>
       <option value="40">40</option>
     </select>
-    <button id="searchBtn" class="btn btn-accent">Найти</button>
+    <button id="searchBtn" class="btn btn-accent" data-i18n="searchBtn">Найти</button>
   </div>
+  <label class="lang-switch" title="Language">
+    <i class="ri-global-line"></i>
+    <select id="langSelect" class="lang-select" aria-label="Language"></select>
+  </label>
 </div>
 
 <div class="main">
   <!-- Left Library Sidebar -->
   <div class="sidebar">
-    <div class="side-label"><span>Библиотека</span></div>
-    <div id="navSearch" class="nav-item active"><span class="nav-left"><i class="ri-search-line"></i><span class="nav-name">Поиск</span></span><span id="cntSearch" class="nav-count">0</span></div>
-    <div id="navFavs" class="nav-item"><span class="nav-left"><i class="ri-star-fill"></i><span class="nav-name">Избранное</span></span><span id="cntFavs" class="nav-count">0</span></div>
+    <div class="side-label"><span data-i18n="library">Библиотека</span></div>
+    <div id="navSearch" class="nav-item active"><span class="nav-left"><i class="ri-search-line"></i><span class="nav-name" data-i18n="navSearch">Поиск</span></span><span id="cntSearch" class="nav-count">0</span></div>
+    <div id="navFavs" class="nav-item"><span class="nav-left"><i class="ri-star-fill"></i><span class="nav-name" data-i18n="navFavs">Избранное</span></span><span id="cntFavs" class="nav-count">0</span></div>
 
     <div class="side-label">
-      <span>Плейлисты</span>
-      <button id="newPlBtn" class="btn btn-sm" style="padding:2px 7px;" title="Создать плейлист"><i class="ri-add-line" style="margin:0;"></i></button>
+      <span data-i18n="playlists">Плейлисты</span>
+      <button id="newPlBtn" class="btn btn-sm" style="padding:2px 7px;" title="Создать плейлист" data-i18n-title="createPlaylist"><i class="ri-add-line" style="margin:0;"></i></button>
     </div>
     <div id="plNavList"></div>
 
     <div class="side-footer">
-      <button id="exportBtn" class="btn" title="Экспорт JSON">Экспорт</button>
-      <button id="importBtn" class="btn" title="Импорт JSON">Импорт</button>
+      <button id="exportBtn" class="btn" title="Экспорт JSON" data-i18n="exportBtn" data-i18n-title="exportTitle">Экспорт</button>
+      <button id="importBtn" class="btn" title="Импорт JSON" data-i18n="importBtn" data-i18n-title="importTitle">Импорт</button>
       <input id="importFile" type="file" accept=".json" style="display:none;">
     </div>
   </div>
@@ -715,22 +745,22 @@ input[type="range"]::-webkit-slider-thumb {
   <!-- Center Track Feed -->
   <div class="feed">
     <div class="feed-header">
-      <div id="feedTitle" class="feed-title">Поиск SoundCloud</div>
+      <div id="feedTitle" class="feed-title" data-i18n="feedSearchTitle">Поиск SoundCloud</div>
       <div id="feedActions" class="feed-actions"></div>
     </div>
     <div id="statusRow" class="status">
       <span id="spinner" class="spinner"></span>
-      <span id="statusText">Введи запрос сверху или вставь ссылку на трек/плейлист.</span>
+      <span id="statusText" data-i18n="statusIdle">Введи запрос сверху или вставь ссылку на трек/плейлист.</span>
     </div>
     <div id="trackList" class="track-grid"></div>
     <div id="loadMoreWrap" class="load-more-wrap" style="display:none;">
-      <button id="loadMoreBtn" class="btn">Загрузить ещё (+15 треков)</button>
+      <button id="loadMoreBtn" class="btn" data-i18n="loadMore">Загрузить ещё (+15 треков)</button>
     </div>
   </div>
 
   <!-- Right Studio DSP Rack -->
   <div id="dspRack" class="rack">
-    <div class="rack-note">
+    <div class="rack-note" data-i18n-html="rackNote">
       В Garry's Mod звук воспроизводится напрямую через нативный движок <strong>BASS</strong> (стабильнее и с 3D-радиусом). EQ и компрессор работают в браузерном режиме.
     </div>
 
@@ -788,15 +818,15 @@ input[type="range"]::-webkit-slider-thumb {
   <div class="now-box">
     <img id="nowArt" class="now-art" alt="">
     <div class="now-meta">
-      <div id="nowTitle" class="now-title">Ничего не играет</div>
-      <div id="nowArtist" class="now-artist">Выбери трек</div>
+      <div id="nowTitle" class="now-title" data-i18n="nothingPlaying">Ничего не играет</div>
+      <div id="nowArtist" class="now-artist" data-i18n="pickTrack">Выбери трек</div>
     </div>
   </div>
   <div class="transport-btns">
     <button id="shuffleBtn" class="icon-btn" title="Shuffle"><i class="ri-shuffle-line"></i></button>
-    <button id="prevBtn" class="icon-btn" title="Предыдущий"><i class="ri-skip-back-fill"></i></button>
+    <button id="prevBtn" class="icon-btn" title="Предыдущий" data-i18n-title="prevTrack"><i class="ri-skip-back-fill"></i></button>
     <button id="playPauseBtn" class="play-btn" title="Play / Pause"><i class="ri-play-fill"></i></button>
-    <button id="nextBtn" class="icon-btn" title="Следующий"><i class="ri-skip-forward-fill"></i></button>
+    <button id="nextBtn" class="icon-btn" title="Следующий" data-i18n-title="nextTrack"><i class="ri-skip-forward-fill"></i></button>
     <button id="repeatBtn" class="icon-btn" title="Повтор: выкл"><i class="ri-repeat-2-line"></i></button>
   </div>
   <div class="seek-wrap">
@@ -813,10 +843,10 @@ input[type="range"]::-webkit-slider-thumb {
 <!-- Add to playlist modal -->
 <div id="plModal" class="modal-bg">
   <div class="modal">
-    <h3>Добавить в плейлист</h3>
+    <h3 data-i18n="addToPlaylist">Добавить в плейлист</h3>
     <div id="modalPlList" class="modal-list"></div>
     <div class="modal-actions">
-      <button id="modalCloseBtn" class="btn">Закрыть</button>
+      <button id="modalCloseBtn" class="btn" data-i18n="closeBtn">Закрыть</button>
     </div>
   </div>
 </div>
@@ -824,11 +854,11 @@ input[type="range"]::-webkit-slider-thumb {
 <!-- Text prompt modal (replaces window.prompt for GMod DHTML compatibility) -->
 <div id="textModal" class="modal-bg">
   <div class="modal">
-    <h3 id="textModalTitle">Введите название</h3>
-    <input id="textModalInput" class="modal-input" type="text" maxlength="80" placeholder="Название плейлиста...">
+    <h3 id="textModalTitle" data-i18n="enterName">Введите название</h3>
+    <input id="textModalInput" class="modal-input" type="text" maxlength="80" placeholder="Название плейлиста..." data-i18n-placeholder="playlistNamePlaceholder">
     <div class="modal-actions">
-      <button id="textModalCancel" class="btn">Отмена</button>
-      <button id="textModalOk" class="btn btn-accent">Сохранить</button>
+      <button id="textModalCancel" class="btn" data-i18n="cancelBtn">Отмена</button>
+      <button id="textModalOk" class="btn btn-accent" data-i18n="saveBtn">Сохранить</button>
     </div>
   </div>
 </div>
@@ -836,11 +866,11 @@ input[type="range"]::-webkit-slider-thumb {
 <!-- Confirm modal (replaces window.confirm for GMod DHTML compatibility) -->
 <div id="confirmModal" class="modal-bg">
   <div class="modal">
-    <h3 id="confirmModalTitle">Подтверждение</h3>
+    <h3 id="confirmModalTitle" data-i18n="confirmTitle">Подтверждение</h3>
     <p id="confirmModalMsg"></p>
     <div class="modal-actions">
-      <button id="confirmModalCancel" class="btn">Отмена</button>
-      <button id="confirmModalOk" class="btn btn-danger">Удалить</button>
+      <button id="confirmModalCancel" class="btn" data-i18n="cancelBtn">Отмена</button>
+      <button id="confirmModalOk" class="btn btn-danger" data-i18n="deleteBtn">Удалить</button>
     </div>
   </div>
 </div>
@@ -901,6 +931,233 @@ let isSeeking = false;
 let isSwitchingSrc = false;
 let shuffleOn = false;
 let repeatMode = 0; // 0: off, 1: all, 2: one
+
+const I18N = {
+  ru: {
+    modeBrowser: "БРАУЗЕР",
+    modeRadio: "3D РАДИО",
+    modePersonal: "ЛИЧНЫЙ ПЛЕЕР",
+    searchPlaceholder: "Поиск треков или вставь ссылку SoundCloud...",
+    searchBtn: "Найти",
+    library: "Библиотека",
+    navSearch: "Поиск",
+    navFavs: "Избранное",
+    playlists: "Плейлисты",
+    createPlaylist: "Создать плейлист",
+    exportBtn: "Экспорт",
+    exportTitle: "Экспорт JSON",
+    importBtn: "Импорт",
+    importTitle: "Импорт JSON",
+    feedSearchTitle: "Поиск SoundCloud",
+    feedSearchQuery: "Поиск: {q}",
+    statusIdle: "Введи запрос сверху или вставь ссылку на трек/плейлист.",
+    loadMore: "Загрузить ещё (+15 треков)",
+    rackNote: "В Garry's Mod звук воспроизводится напрямую через нативный движок <strong>BASS</strong> (стабильнее и с 3D-радиусом). EQ и компрессор работают в браузерном режиме.",
+    nothingPlaying: "Ничего не играет",
+    pickTrack: "Выбери трек",
+    prevTrack: "Предыдущий",
+    nextTrack: "Следующий",
+    repeatOff: "Повтор: выкл",
+    repeatAll: "Повтор: всё",
+    repeatOne: "Повтор: 1 трек",
+    addToPlaylist: "Добавить в плейлист",
+    closeBtn: "Закрыть",
+    enterName: "Введите название",
+    playlistNamePlaceholder: "Название плейлиста...",
+    cancelBtn: "Отмена",
+    saveBtn: "Сохранить",
+    confirmTitle: "Подтверждение",
+    deleteBtn: "Удалить",
+    playAll: "Играть всё",
+    renameBtn: "Переименовать",
+    renamePlaylistTitle: "Переименовать плейлист",
+    newPlaylistTitle: "Новый плейлист",
+    deletePlaylistTitle: "Удалить плейлист?",
+    deletePlaylistDesc: "Плейлист «{name}» будет удалён без возможности восстановления.",
+    emptyTitleSearch: "Пока пусто",
+    emptyTitleList: "Здесь пока нет треков",
+    emptyDescSearch: "Введи название трека/артиста или вставь прямую ссылку на трек/плейлист SoundCloud.",
+    emptyDescList: t("emptyDescList"),
+    addToFav: "В избранное",
+    removeFromPl: "Убрать из плейлиста",
+    launchingGmod: "Запускаю в GMod: {title}",
+    connectingStream: "Подключаю поток: {title}",
+    playingEq: "Играет (EQ/FX): {title}",
+    playingCdn: "Играет (прямой CDN): {title}",
+    playingHls: "Играет (HLS): {title}",
+    streamFailed: "Не удалось включить трек: {err}",
+    streamNoAudio: "Сервер не смог отдать аудиопоток",
+    loadingLink: "Загружаю ссылку SoundCloud...",
+    searching: "Ищу до {n} треков по запросу «{q}»...",
+    foundTracks: "Найдено треков: {n}",
+    searchError: "Ошибка поиска: {err}",
+    libImported: "Библиотека импортирована.",
+    libInvalidJson: "Неверный формат JSON библиотеки.",
+    libReadError: "Ошибка чтения JSON файла.",
+    errNet: "сбой сети",
+    errDecode: "ошибка декодирования",
+    errFormat: "неподдерживаемый формат",
+    errCode: "код {code}",
+    audioError: "Ошибка аудиопотока ({detail}).",
+    seeking: "Перематываю на {time}...",
+    seekUnsupported: "Поток не поддерживает перемотку",
+    seekError: "Не удалось перемотать: {err}",
+  },
+  en: {
+    modeBrowser: "BROWSER",
+    modeRadio: "3D RADIO",
+    modePersonal: "PERSONAL PLAYER",
+    searchPlaceholder: "Search tracks or paste a SoundCloud URL...",
+    searchBtn: "Search",
+    library: "Library",
+    navSearch: "Search",
+    navFavs: "Favorites",
+    playlists: "Playlists",
+    createPlaylist: "Create playlist",
+    exportBtn: "Export",
+    exportTitle: "Export JSON",
+    importBtn: "Import",
+    importTitle: "Import JSON",
+    feedSearchTitle: "SoundCloud Search",
+    feedSearchQuery: "Search: {q}",
+    statusIdle: "Type a query above or paste a SoundCloud track/playlist link.",
+    loadMore: "Load more (+15 tracks)",
+    rackNote: "In Garry's Mod audio plays directly via native <strong>BASS</strong> (more stable with 3D falloff). EQ and Compressor run in browser mode.",
+    nothingPlaying: "Nothing playing",
+    pickTrack: "Pick a track",
+    prevTrack: "Previous",
+    nextTrack: "Next",
+    repeatOff: "Repeat: off",
+    repeatAll: "Repeat: all",
+    repeatOne: "Repeat: 1 track",
+    addToPlaylist: "Add to playlist",
+    closeBtn: "Close",
+    enterName: "Enter name",
+    playlistNamePlaceholder: "Playlist name...",
+    cancelBtn: "Cancel",
+    saveBtn: "Save",
+    confirmTitle: "Confirm",
+    deleteBtn: "Delete",
+    playAll: "Play all",
+    renameBtn: "Rename",
+    renamePlaylistTitle: "Rename playlist",
+    newPlaylistTitle: "New playlist",
+    deletePlaylistTitle: "Delete playlist?",
+    deletePlaylistDesc: "Playlist \"{name}\" will be permanently deleted.",
+    emptyTitleSearch: "Nothing here yet",
+    emptyTitleList: "No tracks yet",
+    emptyDescSearch: "Enter a track/artist name or paste a direct SoundCloud track/playlist URL.",
+    emptyDescList: "Add tracks to Favorites or a playlist straight from search.",
+    addToFav: "Add to favorites",
+    removeFromPl: "Remove from playlist",
+    launchingGmod: "Starting in GMod: {title}",
+    connectingStream: "Connecting stream: {title}",
+    playingEq: "Playing (EQ/FX): {title}",
+    playingCdn: "Playing (direct CDN): {title}",
+    playingHls: "Playing (HLS): {title}",
+    streamFailed: "Could not play track: {err}",
+    streamNoAudio: "Server could not return audio stream",
+    loadingLink: "Loading SoundCloud link...",
+    searching: "Searching up to {n} tracks for \"{q}\"...",
+    foundTracks: "Tracks found: {n}",
+    searchError: "Search error: {err}",
+    libImported: "Library imported.",
+    libInvalidJson: "Invalid library JSON format.",
+    libReadError: "Failed to read JSON file.",
+    errNet: "network failure",
+    errDecode: "decode error",
+    errFormat: "unsupported format",
+    errCode: "code {code}",
+    audioError: "Audio stream error ({detail}).",
+    seeking: "Seeking to {time}...",
+    seekUnsupported: "Stream does not support seeking",
+    seekError: "Seek failed: {err}",
+  }
+};
+
+// Add new languages here (code -> display label) and add matching dictionary in I18N
+const LANG_META = [
+  { code: "en", label: "English" },
+  { code: "ru", label: "Русский" },
+];
+
+const DEFAULT_LANG = "en";
+let currentLang = DEFAULT_LANG;
+try {
+  const saved = localStorage.getItem("sc_studio_lang");
+  if (saved && I18N[saved]) currentLang = saved;
+} catch (_) {}
+
+function populateLangSelect() {
+  const sel = document.getElementById("langSelect");
+  if (!sel) return;
+  sel.innerHTML = "";
+  LANG_META.forEach(item => {
+    if (!I18N[item.code]) return;
+    const opt = document.createElement("option");
+    opt.value = item.code;
+    opt.textContent = item.label;
+    opt.selected = (item.code === currentLang);
+    sel.appendChild(opt);
+  });
+}
+
+function t(key, vars) {
+  const dict = I18N[currentLang] || I18N[DEFAULT_LANG] || I18N.en;
+  let str = dict[key] !== undefined ? dict[key] : ((I18N[DEFAULT_LANG] && I18N[DEFAULT_LANG][key]) || key);
+  if (vars) {
+    Object.keys(vars).forEach(k => {
+      str = str.replace(new RegExp("\{" + k + "\}", "g"), String(vars[k]));
+    });
+  }
+  return str;
+}
+
+function updateRepeatTooltip() {
+  repeatBtn.title = repeatMode === 0 ? t("repeatOff") : (repeatMode === 1 ? t("repeatAll") : t("repeatOne"));
+}
+
+function applyLanguage(lang) {
+  currentLang = I18N[lang] ? lang : DEFAULT_LANG;
+  try { localStorage.setItem("sc_studio_lang", currentLang); } catch (_) {}
+  document.documentElement.lang = currentLang;
+
+  const sel = document.getElementById("langSelect");
+  if (sel && sel.value !== currentLang) sel.value = currentLang;
+
+  document.querySelectorAll("[data-i18n]").forEach(el => {
+    el.textContent = t(el.getAttribute("data-i18n"));
+  });
+  document.querySelectorAll("[data-i18n-html]").forEach(el => {
+    el.innerHTML = t(el.getAttribute("data-i18n-html"));
+  });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach(el => {
+    el.placeholder = t(el.getAttribute("data-i18n-placeholder"));
+  });
+  document.querySelectorAll("[data-i18n-title]").forEach(el => {
+    el.title = t(el.getAttribute("data-i18n-title"));
+  });
+
+  if (modeBadge.classList.contains("radio")) {
+    modeBadge.textContent = t("modeRadio");
+  } else if (modeBadge.classList.contains("personal")) {
+    modeBadge.textContent = t("modePersonal");
+  } else {
+    modeBadge.textContent = t("modeBrowser");
+  }
+
+  if (!currentTrack) {
+    nowTitle.textContent = t("nothingPlaying");
+    nowArtist.textContent = t("pickTrack");
+  }
+
+  updateRepeatTooltip();
+  if (typeof renderSidebar === "function") renderSidebar();
+  if (typeof renderList === "function") renderList();
+  if (typeof window.gmodPlayer === "object" && window.gmodPlayer && typeof window.gmodPlayer.onLangChange === "function") {
+    try { window.gmodPlayer.onLangChange(currentLang); } catch (_) {}
+  }
+}
 let isMuted = false;
 let modalTrack = null;
 
@@ -977,7 +1234,7 @@ let confirmModalCb = null;
 function openConfirmModal(title, msg, okLabel, onConfirm) {
   document.getElementById("confirmModalTitle").textContent = title;
   document.getElementById("confirmModalMsg").textContent = msg;
-  document.getElementById("confirmModalOk").textContent = okLabel || "Удалить";
+  document.getElementById("confirmModalOk").textContent = okLabel || t("deleteBtn");
   confirmModalCb = onConfirm;
   document.getElementById("confirmModal").classList.add("show");
 }
@@ -1197,7 +1454,7 @@ function updateProgressUI(pos, dur) {
 window.SCStudio = {
   setMode(isRadio, label) {
     dspRack.classList.add("gmod-mode");
-    modeBadge.textContent = label || (isRadio ? "3D РАДИО" : "ЛИЧНЫЙ ПЛЕЕР");
+    modeBadge.textContent = label || (isRadio ? t("modeRadio") : t("modePersonal"));
     modeBadge.classList.toggle("radio", !!isRadio);
     modeBadge.classList.toggle("personal", !isRadio);
     applyVolumeToEngine();
@@ -1279,13 +1536,13 @@ function renderList() {
   feedActions.innerHTML = "";
 
   if (activeView === "search") {
-    feedTitle.textContent = lastQuery ? `Поиск: ${lastQuery}` : "Поиск SoundCloud";
+    feedTitle.textContent = lastQuery ? t("feedSearchQuery", { q: lastQuery }) : t("feedSearchTitle");
   } else if (activeView === "favs") {
-    feedTitle.textContent = "Избранное";
+    feedTitle.textContent = t("navFavs");
     if (items.length) {
       const bPlayAll = document.createElement("button");
       bPlayAll.className = "btn btn-sm btn-accent";
-      bPlayAll.innerHTML = '<i class="ri-play-fill"></i>Играть всё';
+      bPlayAll.innerHTML = '<i class="ri-play-fill"></i>' + t("playAll");
       bPlayAll.onclick = () => playTrackFromList(items, 0);
       feedActions.appendChild(bPlayAll);
     }
@@ -1293,23 +1550,23 @@ function renderList() {
     feedTitle.textContent = pl.name;
     const bPlayAll = document.createElement("button");
     bPlayAll.className = "btn btn-sm btn-accent";
-    bPlayAll.innerHTML = '<i class="ri-play-fill"></i>Играть всё';
+    bPlayAll.innerHTML = '<i class="ri-play-fill"></i>' + t("playAll");
     bPlayAll.onclick = () => { if (pl.tracks.length) playTrackFromList(pl.tracks, 0); };
 
     const bRen = document.createElement("button");
     bRen.className = "btn btn-sm";
-    bRen.textContent = "Переименовать";
+    bRen.textContent = t("renameBtn");
     bRen.onclick = () => {
-      openTextModal("Переименовать плейлист", pl.name, (newName) => {
+      openTextModal(t("renamePlaylistTitle"), pl.name, (newName) => {
         if (newName) { pl.name = newName; persistLibrary(); renderList(); }
       });
     };
 
     const bDel = document.createElement("button");
     bDel.className = "btn btn-sm btn-danger";
-    bDel.textContent = "Удалить";
+    bDel.textContent = t("deleteBtn");
     bDel.onclick = () => {
-      openConfirmModal("Удалить плейлист?", `Плейлист «${pl.name}» будет удалён без возможности восстановления.`, "Удалить", () => {
+      openConfirmModal(t("deletePlaylistTitle"), t("deletePlaylistDesc", { name: pl.name }), t("deleteBtn"), () => {
         library.playlists = library.playlists.filter(x => x.id !== pl.id);
         activeView = "favs";
         persistLibrary();
@@ -1335,10 +1592,10 @@ function renderList() {
     const empty = document.createElement("div");
     empty.className = "empty";
     const strong = document.createElement("strong");
-    strong.textContent = activeView === "search" ? "Пока пусто" : "Здесь пока нет треков";
+    strong.textContent = activeView === "search" ? t("emptyTitleSearch") : t("emptyTitleList");
     const desc = document.createTextNode(
       activeView === "search"
-        ? "Введи название трека/артиста или вставь прямую ссылку на трек/плейлист SoundCloud."
+        ? t("emptyDescSearch")
         : "Добавляй треки в избранное или плейлист прямо из поиска."
     );
     empty.appendChild(strong);
@@ -1381,13 +1638,13 @@ function renderList() {
 
     const addBtn = document.createElement("button");
     addBtn.className = "icon-btn";
-    addBtn.title = "Добавить в плейлист";
+    addBtn.title = t("addToPlaylist");
     addBtn.innerHTML = '<i class="ri-add-line"></i>';
     addBtn.onclick = (e) => { e.stopPropagation(); openAddModal(item); };
 
     const favBtn = document.createElement("button");
     favBtn.className = "icon-btn" + (isFav(item.url) ? " saved" : "");
-    favBtn.title = "В избранное";
+    favBtn.title = t("addToFav");
     favBtn.innerHTML = isFav(item.url) ? '<i class="ri-star-fill"></i>' : '<i class="ri-star-line"></i>';
     favBtn.onclick = (e) => { e.stopPropagation(); toggleFavorite(item); };
 
@@ -1401,7 +1658,7 @@ function renderList() {
     if (pl) {
       const rmBtn = document.createElement("button");
       rmBtn.className = "icon-btn";
-      rmBtn.title = "Убрать из плейлиста";
+      rmBtn.title = t("removeFromPl");
       rmBtn.innerHTML = '<i class="ri-close-line"></i>';
       rmBtn.onclick = (e) => {
         e.stopPropagation();
@@ -1473,7 +1730,7 @@ async function playTrack(item) {
   // Inside GMod: use native BASS (sound.PlayURL)
   if (isGMod()) {
     try { audio.pause(); } catch (e) {}
-    setStatus(true, `Запускаю в GMod: ${item.title}`);
+    setStatus(true, t("launchingGmod", { title: item.title }));
     window.gmodPlayer.onPlay(item.url, item.title, item.direct_url || "");
     return;
   }
@@ -1484,13 +1741,13 @@ async function playTrack(item) {
     window._hlsInst = null;
   }
   initAudioGraph();
-  setStatus(true, `Подключаю поток: ${item.title}`);
+  setStatus(true, t("connectingStream", { title: item.title }));
   audio.src = `/api/stream?url=${encodeURIComponent(item.url)}`;
   try {
     await audio.play();
     playbackState = "playing";
     setPlayButtonVisual();
-    setStatus(false, `Играет (EQ/FX): ${item.title}`, "ok");
+    setStatus(false, t("playingEq", { title: item.title }), "ok");
     renderList();
   } catch (err1) {
     try {
@@ -1501,7 +1758,7 @@ async function playTrack(item) {
         await audio.play();
         playbackState = "playing";
         setPlayButtonVisual();
-        setStatus(false, `Играет (прямой CDN): ${item.title}`, "ok");
+        setStatus(false, t("playingCdn", { title: item.title }), "ok");
         renderList();
         return;
       }
@@ -1520,7 +1777,7 @@ async function playTrack(item) {
           await audio.play();
           playbackState = "playing";
           setPlayButtonVisual();
-          setStatus(false, `Играет (HLS): ${item.title}`, "ok");
+          setStatus(false, t("playingHls", { title: item.title }), "ok");
           renderList();
           return;
         }
@@ -1529,16 +1786,16 @@ async function playTrack(item) {
           await audio.play();
           playbackState = "playing";
           setPlayButtonVisual();
-          setStatus(false, `Играет (HLS): ${item.title}`, "ok");
+          setStatus(false, t("playingHls", { title: item.title }), "ok");
           renderList();
           return;
         }
       }
-      throw new Error(d.error || "Сервер не смог отдать аудиопоток (обнови server.py до v7.2)");
+      throw new Error(d.error || t("streamNoAudio"));
     } catch (err2) {
       playbackState = "error";
       setPlayButtonVisual();
-      setStatus(false, `Не удалось включить трек: ${err2.message}`, "error");
+      setStatus(false, t("streamFailed", { err: err2.message }), "error");
       renderList();
     }
   }
@@ -1599,19 +1856,19 @@ async function doSearch(customLimit) {
   if (currentLimit > 40) currentLimit = 40;
   activeView = "search";
   renderSidebar();
-  setStatus(true, q.startsWith("http") ? "Загружаю ссылку SoundCloud..." : `Ищу до ${currentLimit} треков по запросу «${q}»...`);
+  setStatus(true, q.startsWith("http") ? t("loadingLink") : t("searching", { n: currentLimit, q }));
   try {
     const res = await fetch(`/api/search?q=${encodeURIComponent(q)}&limit=${currentLimit}`);
     const data = await res.json();
     if (mySeq !== searchSeq) return; // ignore stale response
     if (data.error) throw new Error(data.error);
     searchResults = data.results || [];
-    setStatus(false, `Найдено треков: ${searchResults.length}`, searchResults.length ? "ok" : "");
+    setStatus(false, t("foundTracks", { n: searchResults.length }), searchResults.length ? "ok" : "");
     renderSidebar();
     renderList();
   } catch (err) {
     if (mySeq !== searchSeq) return;
-    setStatus(false, `Ошибка поиска: ${err.message}`, "error");
+    setStatus(false, t("searchError", { err: err.message }), "error");
   }
 }
 
@@ -1619,7 +1876,7 @@ async function doSearch(customLimit) {
 document.getElementById("navSearch").onclick = () => { activeView = "search"; renderSidebar(); renderList(); };
 document.getElementById("navFavs").onclick = () => { activeView = "favs"; renderSidebar(); renderList(); };
 document.getElementById("newPlBtn").onclick = () => {
-  openTextModal("Новый плейлист", "", (name) => {
+  openTextModal(t("newPlaylistTitle"), "", (name) => {
     if (!name) return;
     const pl = { id: "pl_" + Date.now(), name, tracks: [] };
     library.playlists.push(pl);
@@ -1629,6 +1886,11 @@ document.getElementById("newPlBtn").onclick = () => {
   });
 };
 
+populateLangSelect();
+const langSelectEl = document.getElementById("langSelect");
+if (langSelectEl) {
+  langSelectEl.onchange = () => applyLanguage(langSelectEl.value);
+}
 document.getElementById("modalCloseBtn").onclick = () => document.getElementById("plModal").classList.remove("show");
 document.getElementById("plModal").onclick = (e) => {
   if (e.target.id === "plModal") e.target.classList.remove("show");
@@ -1680,12 +1942,12 @@ document.getElementById("importFile").onchange = (e) => {
         library = parsed;
         persistLibrary();
         renderList();
-        setStatus(false, "Библиотека импортирована.", "ok");
+        setStatus(false, t("libImported"), "ok");
       } else {
-        setStatus(false, "Неверный формат JSON библиотеки.", "error");
+        setStatus(false, t("libInvalidJson"), "error");
       }
     } catch (err) {
-      setStatus(false, "Ошибка чтения JSON файла.", "error");
+      setStatus(false, t("libReadError"), "error");
     }
     e.target.value = "";
   };
@@ -1722,7 +1984,7 @@ repeatBtn.onclick = () => {
   repeatMode = (repeatMode + 1) % 3;
   repeatBtn.classList.toggle("on", repeatMode > 0);
   repeatBtn.innerHTML = repeatMode === 2 ? '<i class="ri-repeat-one-line"></i>' : '<i class="ri-repeat-2-line"></i>';
-  repeatBtn.title = repeatMode === 0 ? "Повтор: выкл" : (repeatMode === 1 ? "Повтор: всё" : "Повтор: 1 трек");
+  updateRepeatTooltip();
 };
 muteBtn.onclick = () => {
   isMuted = !isMuted;
@@ -1745,11 +2007,11 @@ audio.onerror = () => {
   if (isSwitchingSrc || !audio.currentSrc || (err && err.code === 1)) return;
   const code = err ? err.code : 0;
   const reasons = {
-    2: "сбой сети",
-    3: "ошибка декодирования",
-    4: "неподдерживаемый формат"
+    2: t("errNet"),
+    3: t("errDecode"),
+    4: t("errFormat")
   };
-  const detail = reasons[code] || ("код " + code);
+  const detail = reasons[code] || t("errCode", { code });
   // If browser failed after seeking on stitched stream, try hls.js automatically
   if (currentTrack && !window._hlsInst && seekBase > 0) {
     seekWithHlsFallback(currentTrack, seekBase);
@@ -1757,7 +2019,7 @@ audio.onerror = () => {
   }
   playbackState = "error";
   setPlayButtonVisual();
-  setStatus(false, `Ошибка аудиопотока (${detail}).`, "error");
+  setStatus(false, t("audioError", { detail }), "error");
 };
 audio.ontimeupdate = () => {
   if (!isGMod()) {
@@ -1775,7 +2037,7 @@ seekBar.oninput = () => {
 };
 async function seekWithHlsFallback(item, targetSec) {
   try {
-    setStatus(true, `Перематываю на ${fmtTime(targetSec)}...`);
+    setStatus(true, t("seeking", { time: fmtTime(targetSec) }));
     const r = await fetch(`/api/resolve?url=${encodeURIComponent(item.url)}`);
     const d = await r.json();
     if (d.ok && d.stream_url && d.is_hls && window.Hls && window.Hls.isSupported()) {
@@ -1799,7 +2061,7 @@ async function seekWithHlsFallback(item, targetSec) {
       isSwitchingSrc = false;
       playbackState = "playing";
       setPlayButtonVisual();
-      setStatus(false, `Играет (HLS): ${item.title}`, "ok");
+      setStatus(false, t("playingHls", { title: item.title }), "ok");
       return;
     }
     if (d.ok && d.stream_url && !d.is_hls) {
@@ -1819,15 +2081,15 @@ async function seekWithHlsFallback(item, targetSec) {
       isSwitchingSrc = false;
       playbackState = "playing";
       setPlayButtonVisual();
-      setStatus(false, `Играет (CDN): ${item.title}`, "ok");
+      setStatus(false, t("playingCdn", { title: item.title }), "ok");
       return;
     }
-    throw new Error(d.error || "Поток не поддерживает перемотку");
+    throw new Error(d.error || t("seekUnsupported"));
   } catch (err) {
     isSwitchingSrc = false;
     playbackState = "error";
     setPlayButtonVisual();
-    setStatus(false, `Не удалось перемотать: ${err.message}`, "error");
+    setStatus(false, t("seekError", { err: err.message }), "error");
   }
 }
 
@@ -1940,6 +2202,8 @@ syncLibraryFromServer();
 if (isGMod() && typeof window.gmodPlayer.onReady === "function") {
   window.gmodPlayer.onReady();
 }
+
+applyLanguage(currentLang);
 </script>
 </body>
 </html>
