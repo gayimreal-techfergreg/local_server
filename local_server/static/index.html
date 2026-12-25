@@ -603,6 +603,19 @@ input[type="range"]::-webkit-slider-thumb {
   font-weight: 600;
 }
 .modal-item:hover { background: rgba(255, 85, 0, 0.16); border-color: var(--accent); }
+
+#scWidgetBox {
+  display: none;
+  background: #0d0d13;
+  border-top: 1px solid var(--border);
+  height: 92px;
+  padding: 6px 12px;
+  align-items: center;
+  gap: 8px;
+}
+#scWidgetBox.show { display: flex; }
+#scWidgetFrame { width: 100%; height: 78px; border: none; border-radius: 8px; background: #000; }
+
 </style>
 </head>
 <body>
@@ -707,6 +720,10 @@ input[type="range"]::-webkit-slider-thumb {
   </div>
 </div>
 
+<div id="scWidgetBox">
+  <iframe id="scWidgetFrame" allow="autoplay"></iframe>
+  <button id="scWidgetClose" class="icon-btn" title="Закрыть виджет">×</button>
+</div>
 <!-- Bottom Transport Bar -->
 <div class="playerbar">
   <div class="now-box">
@@ -1124,34 +1141,86 @@ function playTrackFromList(list, idx) {
   playTrack(queue[queueIndex]);
 }
 
-function playTrack(item) {
+const scWidgetBox = document.getElementById("scWidgetBox");
+const scWidgetFrame = document.getElementById("scWidgetFrame");
+document.getElementById("scWidgetClose").onclick = () => {
+  scWidgetFrame.src = "about:blank";
+  scWidgetBox.classList.remove("show");
+};
+
+function openWidgetFallback(item, reason) {
+  try { audio.pause(); } catch (e) {}
+  const wUrl = "https://w.soundcloud.com/player/?url=" + encodeURIComponent(item.url) +
+    "&color=%23ff5500&auto_play=true&hide_related=true&show_comments=false&show_user=true&show_reposts=false&visual=false";
+  scWidgetFrame.src = wUrl;
+  scWidgetBox.classList.add("show");
+  playPauseBtn.textContent = "❚❚";
+  setLoading(false, `● Резервный виджет SC (${reason}): ${item.title}`);
+}
+
+async function playTrack(item) {
   if (!item) return;
   currentTrack = item;
   nowTitle.textContent = item.title;
   nowArtist.textContent = item.artist;
   nowArt.src = item.thumbnail || "";
+  scWidgetFrame.src = "about:blank";
+  scWidgetBox.classList.remove("show");
+  renderList();
 
-  // If opened inside GMod 3D Radio menu, hand playback off to GMod's 3D BASS engine
+  // GMod 3D Radio mode: hand off to BASS 3D with direct CDN url when available!
   if (window.gmodRadio && typeof window.gmodRadio.onPlay === "function") {
     try { audio.pause(); } catch (e) {}
-    window.gmodRadio.onPlay(item.url, item.title);
+    let direct = item.direct_url || "";
+    if (!direct) {
+      setLoading(true, `Получаю прямой поток для 3D-радио: ${item.title}`);
+      try {
+        const r = await fetch(`/api/resolve?url=${encodeURIComponent(item.url)}`);
+        const d = await r.json();
+        if (d.ok && !d.is_hls && d.stream_url) direct = d.stream_url;
+      } catch (e) {}
+    }
+    window.gmodRadio.onPlay(item.url, item.title, direct);
     playPauseBtn.textContent = "❚❚";
     setLoading(false, `● 3D Радио играет: ${item.title}`);
     renderList();
     return;
   }
 
+  // Personal mode (Web Audio EQ + Compressor) with 3-tier fallback
   initAudioGraph();
   setLoading(true, `Подключаю поток: ${item.title}`);
+
+  // Tier 1: Same-origin proxy (enables EQ + Compressor + Visualizer)
   audio.src = `/api/stream?url=${encodeURIComponent(item.url)}`;
-  audio.play().then(() => {
+  try {
+    await audio.play();
     playPauseBtn.textContent = "❚❚";
-    setLoading(false, `● Играет: ${item.title}`);
+    setLoading(false, `● Играет (EQ/FX активно): ${item.title}`);
     renderList();
-  }).catch(err => {
-    setLoading(false, `Ошибка воспроизведения: ${err.message}`);
-  });
-  renderList();
+    return;
+  } catch (err1) {
+    console.warn("Proxy stream failed, trying direct CDN:", err1);
+  }
+
+  // Tier 2: Direct CDN URL from /api/resolve (bypasses Render proxy)
+  try {
+    const r = await fetch(`/api/resolve?url=${encodeURIComponent(item.url)}`);
+    const d = await r.json();
+    if (d.ok && !d.is_hls && d.stream_url) {
+      audio.src = d.stream_url;
+      await audio.play();
+      playPauseBtn.textContent = "❚❚";
+      setLoading(false, `● Играет (прямой CDN): ${item.title}`);
+      renderList();
+      return;
+    }
+  } catch (err2) {
+    console.warn("Direct CDN failed, falling back to SoundCloud widget:", err2);
+  }
+
+  // Tier 3: Official SoundCloud Widget (loads directly from player's IP!)
+  openWidgetFallback(item, "прямой поток недоступен");
 }
 
 function playNext() {
