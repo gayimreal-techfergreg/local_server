@@ -1,26 +1,51 @@
 #!/usr/bin/env python3
 """
-HL2 SoundCloud Studio Server (v4) - Render & Local Ready
-Uses Python stdlib + yt-dlp. Zero heavy frameworks.
-
-Env vars:
-  HOST (default: 0.0.0.0)
-  PORT (default: 8787, auto-read from Render)
+HL2 SoundCloud Studio Server (v5.1) - Fast In-Process yt_dlp + Stream Cache
+Optimized for Render free tier & GMod BASS (avoids BASS_ERROR_TIMEOUT).
 """
 
 import json
 import os
-import subprocess
-import sys
+import threading
+import time
 import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+try:
+    import yt_dlp
+except ImportError:
+    yt_dlp = None
 
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8787"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_HTML = os.path.join(BASE_DIR, "static", "index.html")
 LIBRARY_FILE = os.path.join(BASE_DIR, "library.json")
+
+# Cache resolved progressive stream URLs for 25 minutes so BASS connects instantly
+CACHE_TTL = 25 * 60
+STREAM_CACHE = {}
+CACHE_LOCK = threading.Lock()
+
+
+def cache_get(track_url):
+    with CACHE_LOCK:
+        entry = STREAM_CACHE.get(track_url)
+        if not entry:
+            return None
+        stream_url, ctype, ts = entry
+        if (time.time() - ts) > CACHE_TTL:
+            STREAM_CACHE.pop(track_url, None)
+            return None
+        return (stream_url, ctype)
+
+
+def cache_set(track_url, stream_url, ctype):
+    if not track_url or not stream_url:
+        return
+    with CACHE_LOCK:
+        STREAM_CACHE[track_url] = (stream_url, ctype, time.time())
 
 
 def default_library():
@@ -55,14 +80,6 @@ def save_library(data):
         print(f"[library] save warning: {e}", flush=True)
 
 
-def run_ytdlp(args, timeout=120):
-    cmd = [sys.executable, "-m", "yt_dlp", "--no-warnings"] + args
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
-    if proc.returncode != 0 and not proc.stdout.strip():
-        raise RuntimeError(proc.stderr.strip() or "yt-dlp failed")
-    return proc.stdout
-
-
 def pick_thumbnail(item):
     thumb = item.get("thumbnail") or ""
     if not thumb:
@@ -84,58 +101,6 @@ def normalize_track_url(raw_url):
         tid = raw_url.split("soundcloud%3Atracks%3A", 1)[1].split("?", 1)[0]
         return f"https://api.soundcloud.com/tracks/{tid}"
     return raw_url
-
-
-def item_to_track(item):
-    url = item.get("webpage_url") or normalize_track_url(item.get("url") or "")
-    if not url:
-        return None
-    return {
-        "id": str(item.get("id") or url),
-        "title": item.get("title") or "Unknown Track",
-        "artist": item.get("uploader") or item.get("channel") or "SoundCloud",
-        "duration": item.get("duration") or 0,
-        "thumbnail": pick_thumbnail(item),
-        "url": url,
-    }
-
-
-def search_soundcloud(query, limit=25):
-    query = query.strip()
-    if query.startswith("http://") or query.startswith("https://"):
-        # Direct track or playlist URL
-        out = run_ytdlp([
-            "--skip-download",
-            "--ignore-errors",
-            "--dump-json",
-            query,
-        ], timeout=90)
-    else:
-        limit = max(5, min(int(limit), 40))
-        out = run_ytdlp([
-            f"scsearch{limit}:{query}",
-            "--no-playlist",
-            "--skip-download",
-            "--ignore-errors",
-            "--dump-json",
-        ], timeout=120)
-
-    results = []
-    seen = set()
-    for line in out.splitlines():
-        line = line.strip()
-        if not line or not line.startswith("{"):
-            continue
-        try:
-            item = json.loads(line)
-        except Exception:
-            continue
-        track = item_to_track(item)
-        if not track or track["url"] in seen:
-            continue
-        seen.add(track["url"])
-        results.append(track)
-    return results
 
 
 def pick_progressive_audio(info):
@@ -170,19 +135,86 @@ def pick_progressive_audio(info):
     return (None, None)
 
 
+def item_to_track(item):
+    url = item.get("webpage_url") or normalize_track_url(item.get("url") or "")
+    if not url:
+        return None
+    # Pre-cache direct progressive audio URL right during search!
+    stream_url, ctype = pick_progressive_audio(item)
+    if stream_url:
+        cache_set(url, stream_url, ctype)
+    return {
+        "id": str(item.get("id") or url),
+        "title": item.get("title") or "Unknown Track",
+        "artist": item.get("uploader") or item.get("channel") or "SoundCloud",
+        "duration": item.get("duration") or 0,
+        "thumbnail": pick_thumbnail(item),
+        "url": url,
+    }
+
+
+def search_soundcloud(query, limit=25):
+    if yt_dlp is None:
+        raise RuntimeError("yt_dlp is not installed on server")
+
+    query = query.strip()
+    is_url = query.startswith("http://") or query.startswith("https://")
+    target = query if is_url else f"scsearch{max(5, min(int(limit), 40))}:{query}"
+
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "ignoreerrors": True,
+        "noplaylist": not is_url,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(target, download=False)
+
+    if not info:
+        return []
+    entries = info.get("entries") if "entries" in info else [info]
+    results = []
+    seen = set()
+    for item in (entries or []):
+        if not item:
+            continue
+        track = item_to_track(item)
+        if not track or track["url"] in seen:
+            continue
+        seen.add(track["url"])
+        results.append(track)
+    return results
+
+
 def resolve_audio_stream(track_url):
     track_url = normalize_track_url(track_url)
-    out = run_ytdlp([
-        "--no-playlist",
-        "--skip-download",
-        "--dump-single-json",
-        track_url,
-    ], timeout=35)
-    info = json.loads(out)
+    cached = cache_get(track_url)
+    if cached:
+        print(f"[stream] CACHE HIT for {track_url[:65]}", flush=True)
+        return cached
+
+    if yt_dlp is None:
+        raise RuntimeError("yt_dlp is not installed on server")
+
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(track_url, download=False)
+
+    if not info:
+        raise RuntimeError("Could not extract track info from SoundCloud")
+
     stream_url, ctype = pick_progressive_audio(info)
-    if stream_url:
-        return (stream_url, ctype, False)
-    return (track_url, "audio/mpeg", True)
+    if not stream_url:
+        raise RuntimeError("No direct progressive MP3 stream available for this track (HLS-only or geo/Go+ restricted)")
+
+    cache_set(track_url, stream_url, ctype)
+    return (stream_url, ctype)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -225,7 +257,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/health":
-            self.send_json({"ok": True, "service": "hl2_sc_studio", "version": "4.0"})
+            self.send_json({"ok": True, "service": "hl2_sc_studio", "version": "5.1", "cached": len(STREAM_CACHE)})
             return
 
         if parsed.path == "/api/library":
@@ -245,6 +277,7 @@ class Handler(BaseHTTPRequestHandler):
                 results = search_soundcloud(q, limit=limit)
                 self.send_json({"results": results, "count": len(results)})
             except Exception as e:
+                print(f"[search] ERROR: {e}", flush=True)
                 self.send_json({"error": str(e), "results": []}, status=500)
             return
 
@@ -255,31 +288,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 if "soundcloud.com" in track_url.lower():
-                    direct_url, fallback_ctype, use_pipe = resolve_audio_stream(track_url)
+                    direct_url, fallback_ctype = resolve_audio_stream(track_url)
                 else:
-                    direct_url, fallback_ctype, use_pipe = (track_url, "audio/mpeg", False)
-
-                if use_pipe:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "audio/mpeg")
-                    self.send_header("Access-Control-Allow-Origin", "*")
-                    self.end_headers()
-                    proc = subprocess.Popen(
-                        [sys.executable, "-m", "yt_dlp", "--no-warnings", "-f", "bestaudio", "-o", "-", direct_url],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    try:
-                        while True:
-                            chunk = proc.stdout.read(32768)
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
-                    except (BrokenPipeError, ConnectionResetError):
-                        pass
-                    finally:
-                        proc.kill()
-                    return
+                    direct_url, fallback_ctype = (track_url, "audio/mpeg")
 
                 req_headers = {"User-Agent": "Mozilla/5.0"}
                 if "Range" in self.headers:
@@ -313,7 +324,7 @@ class Handler(BaseHTTPRequestHandler):
                         except (BrokenPipeError, ConnectionResetError):
                             break
             except Exception as e:
-                print(f"[stream] ERROR: {e}", flush=True)
+                print(f"[stream] ERROR for {track_url}: {e}", flush=True)
                 try:
                     self.send_json({"error": str(e)}, status=500)
                 except Exception:
@@ -336,10 +347,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if isinstance(payload, dict) and "favorites" in payload and "playlists" in payload:
-            save_library({
-                "favorites": payload["favorites"],
-                "playlists": payload["playlists"],
-            })
+            save_library({"favorites": payload["favorites"], "playlists": payload["playlists"]})
             self.send_json({"ok": True})
             return
 
@@ -348,9 +356,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     print("==============================================")
-    print("  HL2 SoundCloud Studio Server (v4.0)")
+    print("  HL2 SoundCloud Studio Server (v5.1)")
     print(f"  Listening on http://{HOST}:{PORT}")
-    print("  Health check: /api/health (for UptimeRobot)")
+    print("  In-process yt_dlp + 25m stream cache enabled")
     print("==============================================")
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     try:
